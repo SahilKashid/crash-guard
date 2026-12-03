@@ -53,6 +53,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -124,23 +126,16 @@ private fun Countdown(st: AlertState.Counting, onOk: () -> Unit, onSkip: () -> U
             Text(if (st.dryRun) "TEST · DRY RUN" else "CRASH DETECTED", style = MaterialTheme.typography.labelSmall, color = Palette.Coral)
             Text(st.reason, style = MaterialTheme.typography.bodyMedium, color = Palette.Muted)
             Spacer(Modifier.weight(1f))
-            Box(Modifier.size(260.dp).scale(pulse), contentAlignment = Alignment.Center) {
-                Canvas(Modifier.fillMaxSize()) {
-                    val stroke = 16.dp.toPx()
-                    drawCircle(Color.White.copy(alpha = 0.08f), style = Stroke(stroke))
-                    drawArc(
-                        Brush.sweepGradient(listOf(Palette.Coral, Palette.Siren, Palette.Coral)),
-                        startAngle = -90f, sweepAngle = 360f * fraction, useCenter = false,
-                        style = Stroke(stroke, cap = StrokeCap.Round),
-                    )
-                }
-                Text("${(leftMs + 999) / 1000}", fontSize = 110.sp, fontWeight = FontWeight.Black, color = Palette.Text)
-            }
-            Spacer(Modifier.height(12.dp))
-            val who = st.settings.contacts.size
-            Text(
-                "Then: text $who · call ${if (who == 0) st.settings.callNumber else "$who contact${if (who == 1) "" else "s"} × ${st.settings.callRounds}"}",
-                style = MaterialTheme.typography.titleMedium, color = Palette.Text, textAlign = TextAlign.Center,
+            CountdownRingAndCaption(
+                secondsLeft = ((leftMs + 999) / 1000).toInt(),
+                fraction = fraction,
+                pulse = pulse,
+                caption = alertPlanCaption(
+                    st.settings.contacts.size,
+                    st.settings.callRounds,
+                    st.settings.finalCall,
+                    st.settings.callNumber,
+                ),
             )
             Spacer(Modifier.weight(1f))
             Box(
@@ -247,3 +242,40 @@ private fun Block(label: String, content: @Composable () -> Unit) {
         content()
     }
 }
+
+internal val CountdownRingSize = 260.dp
+internal val CountdownPulseMax = 1.06f
+internal val CountdownRingSlot = 276.dp // 260.dp × 1.06, so the pulse never draws over the caption
+internal val CountdownCaptionGap = 20.dp
+
+@Composable
+internal fun CountdownRingAndCaption(secondsLeft: Int, fraction: Float, pulse: Float, caption: String) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+    // Outer slot is sized to the maximum pulse so the visual ring never overlaps the caption.
+    Box(Modifier.size(CountdownRingSlot).testTag("countdown-ring"), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(CountdownRingSize).scale(pulse), contentAlignment = Alignment.Center) {
+            Canvas(Modifier.fillMaxSize()) {
+                val stroke = 16.dp.toPx()
+                drawCircle(Color.White.copy(alpha = 0.08f), style = Stroke(stroke))
+                drawArc(
+                    Brush.sweepGradient(listOf(Palette.Coral, Palette.Siren, Palette.Coral)),
+                    startAngle = -90f, sweepAngle = 360f * fraction, useCenter = false,
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+            }
+            Text("$secondsLeft", fontSize = 110.sp, fontWeight = FontWeight.Black, color = Palette.Text)
+        }
+    }
+    Spacer(Modifier.height(CountdownCaptionGap))
+    Text(
+        caption,
+        modifier = Modifier.fillMaxWidth().testTag("countdown-caption"),
+        style = MaterialTheme.typography.titleMedium,
+        color = Palette.Text,
+        textAlign = TextAlign.Center,
+        maxLines = 2,
+        autoSize = TextAutoSize.StepBased(minFontSize = 12.sp, maxFontSize = 16.sp, stepSize = 0.25.sp),
+    )
+    }
+}
+

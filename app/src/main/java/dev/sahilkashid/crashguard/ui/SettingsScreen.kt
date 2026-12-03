@@ -41,8 +41,6 @@ import dev.sahilkashid.crashguard.data.EmergencyContact
 import dev.sahilkashid.crashguard.data.Settings
 import dev.sahilkashid.crashguard.detection.AlertDefaults
 import dev.sahilkashid.crashguard.detection.Sensitivity
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
 import dev.sahilkashid.crashguard.ui.theme.Palette
 
 @Composable
@@ -92,14 +90,7 @@ fun SettingsScreen(
             }
 
             Card("ROUNDS") {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(1, 2, 3, 5).forEach { r ->
-                        val on = settings.callRounds == r
-                        val bg by animateColorAsState(if (on) Palette.Mint else Palette.Glass, tween(350), label = "r")
-                        val fg by animateColorAsState(if (on) Palette.Night else Palette.Text, tween(350), label = "rt")
-                        Pill("$r×", Modifier.weight(1f), color = bg, textColor = fg) { onRounds(r) }
-                    }
-                }
+                SegmentedPills(listOf(1, 2, 3, 5), settings.callRounds, label = { "$it×" }, onSelect = onRounds)
                 Spacer(Modifier.height(8.dp))
                 Text("Calls everyone in order, up to this many times, until someone stays on the line", style = MaterialTheme.typography.bodyMedium, color = Palette.Muted)
             }
@@ -140,14 +131,7 @@ fun SettingsScreen(
             }
 
             Card("SENSITIVITY") {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Sensitivity.entries.forEach { level ->
-                        val on = settings.sensitivity == level
-                        val bg by animateColorAsState(if (on) Palette.Mint else Palette.Glass, tween(350), label = "sens")
-                        val fg by animateColorAsState(if (on) Palette.Night else Palette.Text, tween(350), label = "sensText")
-                        Pill(level.label.uppercase(), Modifier.weight(1f), color = bg, textColor = fg) { onSensitivity(level) }
-                    }
-                }
+                SegmentedPills(Sensitivity.entries, settings.sensitivity, label = { it.label.uppercase() }, onSelect = onSensitivity)
                 Spacer(Modifier.height(8.dp))
                 Text(
                     "Fires at ${(settings.sensitivity.fireProbability * 100).toInt()}% crash score",
