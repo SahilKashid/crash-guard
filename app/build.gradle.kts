@@ -15,8 +15,9 @@ android {
         applicationId = "dev.sahilkashid.crashguard"
         minSdk = 29
         targetSdk = 37
-        versionCode = 3
-        versionName = "0.3.0"
+        // First versioned release. Future debug iterations bump versionCode only, not versionName.
+        versionCode = 4
+        versionName = "0.1.0"
     }
 
     dependenciesInfo {
@@ -32,7 +33,13 @@ android {
         release {
             // Same certificate as debug so a release upgrades a debug install.
             signingConfig = signingConfigs.getByName("debug")
-            isMinifyEnabled = false
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 
@@ -43,11 +50,20 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.isIncludeAndroidResources = true
+    }
+}
+
+// AGP 9 only creates unit-test tasks for debuggable variants. Enable them
+// for release so we can run the suite against the release compilation.
+androidComponents {
+    beforeVariants(selector().withBuildType("release")) { builder ->
+        (builder as com.android.build.api.variant.HasUnitTestBuilder).enableUnitTest = true
     }
 }
 
@@ -71,6 +87,7 @@ dependencies {
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+    testImplementation("androidx.compose.ui:ui-test-manifest")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")

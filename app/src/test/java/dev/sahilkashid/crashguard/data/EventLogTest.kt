@@ -1,5 +1,7 @@
 package dev.sahilkashid.crashguard.data
 
+import dev.sahilkashid.crashguard.BuildConfig
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -39,7 +41,10 @@ class EventLogTest {
         for (i in 1..5) log.append(record(i))
         val read = log.read()
         assertEquals(listOf(1005L, 1004L, 1003L), read.map { it.atMs })
-        assertTrue(log.exportJson().trim().startsWith("["))
+        val exported = JSONObject(log.exportJson())
+        assertEquals("Crash Guard", exported.getString("app"))
+        assertEquals(BuildConfig.VERSION_NAME, exported.getString("version"))
+        assertEquals(3, exported.getJSONArray("events").length())
         log.clear()
         assertTrue(log.read().isEmpty())
     }

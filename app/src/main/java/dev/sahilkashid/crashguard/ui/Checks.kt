@@ -46,7 +46,7 @@ object Checks {
         add(Check("restricted", "Restricted settings", "If SMS or Call log is greyed out: App info › ⋮ › Allow restricted settings", null, false, CheckKind.RESTRICTED))
         add(Check("overlay", "Appear on top", "Optional · alert opens even while you use another app", Settings.canDrawOverlays(context), false, CheckKind.OVERLAY))
         add(Check("mic", "Microphone", "Optional · loud-bang cue", granted(context, Manifest.permission.RECORD_AUDIO), false, CheckKind.RUNTIME, listOf(Manifest.permission.RECORD_AUDIO)))
-        // Granting it here also turns auto trip detection on; before 0.3.0 fix builds it only granted the permission.
+        // Granting it here also turns auto trip detection on; before this release it only granted the permission.
         add(Check("activity", "Auto trip detection", "Physical activity · starts Driving mode when you drive", granted(context, Manifest.permission.ACTIVITY_RECOGNITION) && settings.autoStart, false, CheckKind.RUNTIME, listOf(Manifest.permission.ACTIVITY_RECOGNITION)))
         if (Build.VERSION.SDK_INT >= 31 && settings.carBtAddress.isNotBlank()) {
             add(Check("bt", "Nearby devices", "Optional · your car's Bluetooth starts trips", granted(context, Manifest.permission.BLUETOOTH_CONNECT), false, CheckKind.RUNTIME, listOf(Manifest.permission.BLUETOOTH_CONNECT)))

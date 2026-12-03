@@ -1,5 +1,6 @@
 package dev.sahilkashid.crashguard.ui
 
+import dev.sahilkashid.crashguard.BuildConfig
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -206,6 +207,12 @@ fun SettingsScreen(
             }
 
             Pill("RESET TUNING", Modifier.fillMaxWidth(), onClick = onReset)
+            Text(
+                "Crash Guard ${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Palette.Muted,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            )
             Spacer(Modifier.height(24.dp))
         }
     }

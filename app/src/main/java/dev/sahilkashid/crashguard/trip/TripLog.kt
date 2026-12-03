@@ -1,6 +1,7 @@
 package dev.sahilkashid.crashguard.trip
 
 import android.content.Context
+import dev.sahilkashid.crashguard.BuildConfig
 import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -108,7 +109,8 @@ object TripLog {
         _version.value++
     }
 
-    fun exportText(context: Context): String = TripLogStore.exportText(entries(context))
+    fun exportText(context: Context): String =
+        "Crash Guard ${BuildConfig.VERSION_NAME} trip detector log\n\n" + TripLogStore.exportText(entries(context))
 
     fun registered(context: Context, ok: Boolean, error: String?) {
         prefs(context).edit {

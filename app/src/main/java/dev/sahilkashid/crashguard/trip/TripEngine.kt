@@ -189,7 +189,7 @@ object TripEngine {
 
     /**
      * The snoozed trip is over: the usual end rules, timed from the later of the last movement and the
-     * stop. A snooze saved by 0.3.0 without a time, or older than [TripConfig.maxSnoozeMs], is over.
+     * stop. A snooze saved by an earlier debug build without a time, or older than [TripConfig.maxSnoozeMs], is over.
      */
     fun snoozeOver(s: TripState, at: Long, c: TripConfig = TripConfig()): Boolean {
         if (s.snoozeAtMs < 0 || at - s.snoozeAtMs >= c.maxSnoozeMs) return true

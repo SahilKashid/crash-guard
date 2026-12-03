@@ -1,5 +1,6 @@
 package dev.sahilkashid.crashguard.data
 
+import dev.sahilkashid.crashguard.BuildConfig
 import dev.sahilkashid.crashguard.detection.CandidateResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -104,5 +105,9 @@ class EventLog(private val file: File, private val cap: Int = 300) {
         _version.value++
     }
 
-    fun exportJson(): String = JSONArray().apply { read().forEach { put(EventCodec.toJson(it)) } }.toString(2)
+    fun exportJson(): String = JSONObject()
+        .put("app", "Crash Guard")
+        .put("version", BuildConfig.VERSION_NAME)
+        .put("events", JSONArray().apply { read().forEach { put(EventCodec.toJson(it)) } })
+        .toString(2)
 }

@@ -8,6 +8,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import dev.sahilkashid.crashguard.BuildConfig
+import org.junit.Assume
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -35,7 +37,18 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xxhdpi")
 class SegmentLayoutTest {
-    @get:Rule val rule = createComposeRule()
+    // Skip before the compose rule launches ComponentActivity (only in the debug manifest;
+    // the release APK must not include that test host).
+    @get:Rule(order = 0) val releaseSkip = org.junit.rules.TestRule { base, _ ->
+        object : org.junit.runners.model.Statement() {
+            override fun evaluate() {
+                Assume.assumeTrue("Compose layout checks run on the debug test host", BuildConfig.DEBUG)
+                base.evaluate()
+            }
+        }
+    }
+    @get:Rule(order = 1) val rule = createComposeRule()
+
 
     @Test
     fun sensitivityPillsEqualAtFontScale1() = assertSensitivityPills(1.0f)

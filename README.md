@@ -4,7 +4,7 @@ Car crash detection for Android, built for the Samsung Galaxy S26 (Android 16). 
 
 > **Disclaimer: Crash Guard is not a certified safety or emergency device.** It is a personal, unaudited, sideloaded app. It can miss real crashes and raise false alarms. It depends on sensors, GPS, mobile signal, battery and Android permissions that can fail or be revoked. Its thresholds were tuned on synthetic sensor traces, not real crash data. Don't rely on it as your only way to get help, and never interact with it while driving.
 
-## How detection works (v0.3)
+## How detection works
 
 The design is original and based on publicly described principles of phone crash detection: multi-sensor fusion, a context gate and a scored classifier. No vendor code or models are used.
 
@@ -38,14 +38,14 @@ These fire: frontal crash at 40 and 50 km/h (with or without mic, and with accel
 
 These don't fire: mild bump at 15 km/h, phone dropped while parked, phone dropped in a parked car, phone dropped while driving, phone tossed on the seat, pothole, speed bump followed by stopping at a signal, hard braking (doesn't even open a candidate), impact followed by driving on, slowing gradually long after an impact, and anything more than a minute after the last drive.
 
-Every scenario runs three ways: at 400 Hz with GPS every second; at the v0.3 **watch rates** (200 Hz accel, 100 Hz gyro, 2 s batches, adaptive GPS, burst after a 0.5 s delay); and at the **100 Hz floor** used on phones with a small sensor FIFO. All fire / no-fire results are the same at watch rates. For the frontal crash, the features and score at watch rates are checked against 400 Hz (score within 5 points). At the 100 Hz floor, the 8 ms phone drops on a hard floor no longer even open a candidate, which is still a no-alarm result.
+Every scenario runs three ways: at 400 Hz with GPS every second; at the **watch rates** (200 Hz accel, 100 Hz gyro, 2 s batches, adaptive GPS, burst after a 0.5 s delay); and at the **100 Hz floor** used on phones with a small sensor FIFO. All fire / no-fire results are the same at watch rates. For the frontal crash, the features and score at watch rates are checked against 400 Hz (score within 5 points). At the 100 Hz floor, the 8 ms phone drops on a hard floor no longer even open a candidate, which is still a no-alarm result.
 
-## Battery design (v0.3)
+## Battery design
 
 The goal: as little battery as possible without weakening detection.
 
 - **Sensor hub batching.** Crash Guard uses the *wake-up* accelerometer and asks the sensor hub to hold samples for up to 2 s (`maxReportLatency`). The CPU sleeps and wakes about 30 times a minute to read a batch, instead of staying awake. It checks the FIFO size, and if the hub can't hold 2 s for all three sensors, it lowers the watch rate (never below 100 Hz accel / 50 Hz gyro / 10 Hz baro).
-- **No permanent wake lock.** v0.2 held one all drive. v0.3 takes a 30 s wake lock only during a candidate, alert or call chain, renewed while busy. Phones with no wake-up accelerometer or no FIFO fall back to the old always-awake mode (shown in Settings › Battery as *CPU kept awake*).
+- **No permanent wake lock.** Earlier debug builds held one all drive. This release takes a 30 s wake lock only during a candidate, alert or call chain, renewed while busy. Phones with no wake-up accelerometer or no FIFO fall back to the old always-awake mode (shown in Settings › Battery as *CPU kept awake*).
 - **Watch → burst.** A spike in the watch stream flushes the FIFO and adds a fastest-rate, unbatched listener until 5 s after the event ends. The 1.5 s before the trigger comes from the watch rate.
 - **Adaptive location.** 1 s during a burst, 2 s when speed is changing or stopped, 5 s at steady cruise. Paused entirely when Activity Recognition says STILL for 2 min *and* speed is ~0 *and* the accelerometer shows no motion. The passive provider (other apps' fixes) is always used for free.
 - **Mic off by default.** If you turn it on, it records loudness continuously, because the bang happens at the moment of impact and can't be captured afterwards.
@@ -54,7 +54,7 @@ The goal: as little battery as possible without weakening detection.
 
 **Expected drain (estimates, not measured on the S26).** These come from public component figures, not a power meter. The real numbers depend on the phone, signal and screen.
 
-| | v0.2 | v0.3 |
+| | Earlier debug builds | 0.1.0 |
 |---|---|---|
 | CPU | Awake all drive (wake lock) | Asleep between 2 s batches |
 | Sensor samples handled | ~1,000/s | ~325/s (burst only on a candidate) |
@@ -155,7 +155,7 @@ Ask each emergency contact to **star you / mark you as a favourite** and allow y
 
 ## Install and first run on the Galaxy S26
 
-1. Download `CrashGuard-debug.apk` from the [`debug` prerelease](../../releases/tag/debug) and open it. Allow installs from your browser or My Files if asked. Installing over an earlier version keeps your settings.
+1. Download `CrashGuard-0.1.0.apk` from the [latest release](https://github.com/SahilKashid/crash-guard/releases/latest) and open it. Allow installs from your browser or My Files if asked. Installing over the earlier debug builds keeps your settings.
 2. **Allow restricted settings.** Android 13+ blocks SMS and Call log access for sideloaded apps. Open Crash Guard once, go to **Settings › Apps › Crash Guard**, tap **⋮** (top right), then **Allow restricted settings**, and confirm. If the menu item isn't there yet, try granting SMS in step 3 first (it will be refused), then come back.
 3. In Crash Guard, tap **SETUP** and work down the list:
    - **Notifications:** Allow.
@@ -177,23 +177,25 @@ Ask each emergency contact to **star you / mark you as a favourite** and allow y
 
 - These are thresholds and weights tuned on synthetic traces. Real crashes, mounts and cars differ. Treat Sensitivity and the event log as your tuning tools.
 - The accelerometer saturates at about 8 to 16 g, which caps the peak and delta-v the app can see in severe crashes.
-- Detection only runs in Driving mode. It still uses GPS throughout the drive; on long trips keep the phone charging. None of the v0.3 battery or trip logic has been tried on a real phone yet.
+- Detection only runs in Driving mode. It still uses GPS throughout the drive; on long trips keep the phone charging.
 - If auto trip launches Driving mode in the background, Android withholds the microphone, so the sound cue only works when you start Driving mode from the app.
 - The heading axis (which way is front or side) is learnt only after a few clear speed-ups or brakes, and resets when the phone is moved in its mount.
 - For call-chain limits (answer detection, voicemail, 112), see *How the call chain decides "answered"* above. **STOP CALLS** stops further calls but doesn't hang up the current one.
 - SMS goes out on the default SMS SIM. If Samsung is set to *Ask every time*, pick a default under *Settings › Connections › SIM manager*.
 - If the phone is unlocked and you're in another app without *Appear on top*, the countdown shows as a heads-up notification (with the alarm) instead of taking over the screen.
-- This is a debug build, signed with a debug key.
+- The release APK is signed with the same key as the earlier debug builds, so it installs over them. It is a sideloaded app, not from Play Store.
 
 ## Build
 
 Requirements: JDK 17 and the Android SDK (compileSdk 37).
 
 ```sh
-./gradlew testDebugUnitTest assembleDebug
-# app/build/outputs/apk/debug/app-debug.apk
+./gradlew testReleaseUnitTest assembleRelease
+# app/build/outputs/apk/release/app-release.apk
 ```
+
+The release build is minified with R8 and resource shrinking, and signed with the Android debug keystore so it upgrades a debug install in place.
 
 - applicationId: `dev.sahilkashid.crashguard`
 - minSdk 29, targetSdk 37
-- Version 0.3.0 (versionCode 3)
+- Version 0.1.0 (versionCode 4). This is the first versioned release; earlier sideloaded APKs were temporary debug iterations (up to versionCode 3).
