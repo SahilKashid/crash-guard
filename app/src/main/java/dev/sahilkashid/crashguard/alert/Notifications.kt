@@ -1,0 +1,135 @@
+package dev.sahilkashid.crashguard.alert
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import dev.sahilkashid.crashguard.MainActivity
+import dev.sahilkashid.crashguard.R
+import dev.sahilkashid.crashguard.driving.DrivingService
+
+object Notifications {
+    const val CHANNEL_DRIVING = "driving"
+    const val CHANNEL_ALERT = "crash_alert"
+    const val CHANNEL_RESULT = "alert_result"
+    const val ID_DRIVING = 2001
+    const val ID_ALERT = 2002
+    const val ID_RESULT = 2003
+
+    private const val ALERT_COLOR = 0xFFFF5D7A.toInt()
+    private const val DRIVE_COLOR = 0xFF9CF6D6.toInt()
+
+    fun ensureChannels(context: Context) {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_DRIVING, "Driving mode", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Shown while Crash Guard is watching for crashes."
+                setShowBadge(false)
+            },
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ALERT, "Crash alert", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Full-screen countdown after a suspected crash."
+                setSound(null, null) // the app plays its own alarm on the alarm stream
+                enableVibration(false)
+                setBypassDnd(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            },
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_RESULT, "Alert result", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "What Crash Guard sent after a countdown ran out."
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            },
+        )
+    }
+
+    fun driving(context: Context, auto: Boolean): Notification {
+        val open = PendingIntent.getActivity(
+            context, 1, Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stop = PendingIntent.getService(
+            context, 2, Intent(context, DrivingService::class.java).setAction(DrivingService.ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(context, CHANNEL_DRIVING)
+            .setSmallIcon(R.drawable.ic_stat_guard)
+            .setColor(DRIVE_COLOR)
+            .setContentTitle("Driving mode on")
+            .setContentText(if (auto) "Started automatically · watching for crashes" else "Watching for crashes")
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(open)
+            .addAction(0, "Stop", stop)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    fun alert(context: Context, dryRun: Boolean, endsAtEpochMs: Long): Notification {
+        val full = PendingIntent.getActivity(
+            context, 3, AlertActivity.intent(context),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val ok = PendingIntent.getBroadcast(
+            context, 4, Intent(context, AlertActionReceiver::class.java).setAction(AlertActionReceiver.ACTION_IM_OK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val builder = NotificationCompat.Builder(context, CHANNEL_ALERT)
+            .setSmallIcon(R.drawable.ic_stat_guard)
+            .setColor(ALERT_COLOR)
+            .setColorized(true)
+            .setContentTitle(if (dryRun) "Test crash alert" else "Crash detected?")
+            .setContentText(if (dryRun) "Dry run · nothing will be sent" else "Contacts will be alerted unless you respond")
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setUsesChronometer(true)
+            .setChronometerCountDown(true)
+            .setWhen(endsAtEpochMs)
+            .setShowWhen(true)
+            .setContentIntent(full)
+            .addAction(0, "I'm OK", ok)
+        if (canUseFullScreenIntent(context)) builder.setFullScreenIntent(full, true)
+        return builder.build()
+    }
+
+    fun result(context: Context, title: String, text: String): Notification {
+        val open = PendingIntent.getActivity(
+            context, 5, AlertActivity.intent(context),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(context, CHANNEL_RESULT)
+            .setSmallIcon(R.drawable.ic_stat_guard)
+            .setColor(ALERT_COLOR)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+    }
+
+    fun post(context: Context, id: Int, notification: Notification) {
+        try {
+            context.getSystemService(NotificationManager::class.java)?.notify(id, notification)
+        } catch (_: SecurityException) {
+            // Notifications denied; the in-app alert still runs.
+        }
+    }
+
+    fun cancel(context: Context, id: Int) {
+        context.getSystemService(NotificationManager::class.java)?.cancel(id)
+    }
+
+    fun canUseFullScreenIntent(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return true
+        return context.getSystemService(NotificationManager::class.java)?.canUseFullScreenIntent() == true
+    }
+}
