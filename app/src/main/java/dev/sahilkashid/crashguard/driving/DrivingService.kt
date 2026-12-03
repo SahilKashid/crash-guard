@@ -14,6 +14,7 @@ import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -22,15 +23,20 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import dev.sahilkashid.crashguard.CrashGuardApp
 import dev.sahilkashid.crashguard.alert.AlertController
 import dev.sahilkashid.crashguard.alert.AlertState
 import dev.sahilkashid.crashguard.alert.LocationCache
 import dev.sahilkashid.crashguard.alert.Notifications
+import dev.sahilkashid.crashguard.data.EventRecord
+import dev.sahilkashid.crashguard.detection.CandidateResult
 import dev.sahilkashid.crashguard.detection.CrashDetector
-import dev.sahilkashid.crashguard.detection.CrashEvent
-import dev.sahilkashid.crashguard.detection.CrashThresholds
-import dev.sahilkashid.crashguard.detection.DetectorConfig
+import dev.sahilkashid.crashguard.detection.DetectionConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,22 +45,25 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
-import kotlin.math.sqrt
+import java.util.concurrent.Executors
 
 /**
- * Driving mode. Foreground service that feeds the accelerometer, GPS speed and
- * (optionally) mic peaks into [CrashDetector] on one background thread.
+ * Driving mode. A foreground service that streams the accelerometer, gyroscope and
+ * barometer at the fastest rate the phone allows, location (fused when Play
+ * services are present, else raw GPS), optional mic features, and in-vehicle
+ * context into [CrashDetector] on one background thread.
  */
 class DrivingService : Service(), SensorEventListener, LocationListener {
     private lateinit var thread: HandlerThread
     private lateinit var handler: Handler
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val logWriter = Executors.newSingleThreadExecutor()
     private val detector = CrashDetector()
     private var wakeLock: PowerManager.WakeLock? = null
     private var sound: SoundMonitor? = null
     private var micInForeground = false
     private var started = false
-    private var gravityFallback = false
+    private var fusedCallback: LocationCallback? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -91,7 +100,7 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
             return false
         }
         val notification = Notifications.driving(this, auto)
-        val withMic = has(Manifest.permission.RECORD_AUDIO) && android.os.Build.VERSION.SDK_INT >= 30
+        val withMic = has(Manifest.permission.RECORD_AUDIO) && Build.VERSION.SDK_INT >= 30
         val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or
             (if (withMic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
         return try {
@@ -118,25 +127,25 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
             .apply { setReferenceCounted(false); acquire() }
 
         val sm = getSystemService(SensorManager::class.java)
-        val linear = sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
-        val sensor = linear ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        gravityFallback = linear == null
-        sensor?.let { sm.registerListener(this, it, SAMPLE_PERIOD_US, handler) }
-
-        val lm = getSystemService(LocationManager::class.java)
-        try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this, thread.looper)
-        } catch (_: Exception) {
-            toast("GPS unavailable")
+        val found = mutableListOf<String>()
+        for (type in intArrayOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_PRESSURE)) {
+            val sensor = sm.getDefaultSensor(type) ?: continue
+            if (sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, handler)) found += sensor.stringType
         }
+        _sensors.value = found
 
+        startLocation()
+        AutoStart.register(this) // in-vehicle context for the detector, when allowed
         handler.post(ticker)
 
         scope.launch {
             CrashGuardApp.instance.settings.settings.collect { s ->
-                handler.post { detector.updateConfig(DetectorConfig(impactG = s.impactG)) }
+                handler.post { detector.updateConfig(DetectionConfig(sensitivity = s.sensitivity)) }
                 if (s.soundDetection && micInForeground) startSound() else stopSound()
             }
+        }
+        scope.launch {
+            VehicleContext.inVehicle.collect { v -> handler.post { detector.onVehicle(v) } }
         }
         scope.launch {
             var wasActive = false
@@ -148,23 +157,46 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun startLocation() {
+        if (AutoStart.playServicesAvailable(this)) {
+            try {
+                val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
+                    .setMinUpdateIntervalMillis(500L)
+                    .build()
+                val cb = object : LocationCallback() {
+                    override fun onLocationResult(result: LocationResult) { result.locations.forEach(::onLocationChanged) }
+                }
+                LocationServices.getFusedLocationProviderClient(this).requestLocationUpdates(request, cb, thread.looper)
+                fusedCallback = cb
+                return
+            } catch (_: Throwable) {}
+        }
+        try {
+            getSystemService(LocationManager::class.java)
+                .requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this, thread.looper)
+        } catch (_: Exception) {
+            toast("GPS unavailable")
+        }
+    }
+
     private val ticker = object : Runnable {
         override fun run() {
-            detector.onTick(SystemClock.elapsedRealtime())?.let(::onCrash)
-            handler.postDelayed(this, 1000L)
+            handle(detector.onTick(SystemClock.elapsedRealtimeNanos()))
+            handler.postDelayed(this, 500L)
         }
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        val x = event.values[0].toDouble()
-        val y = event.values[1].toDouble()
-        val z = event.values[2].toDouble()
-        var magnitude = sqrt(x * x + y * y + z * z)
-        if (gravityFallback) magnitude = kotlin.math.abs(magnitude - CrashThresholds.STANDARD_GRAVITY)
-        val g = magnitude / CrashThresholds.STANDARD_GRAVITY
-        val atMs = event.timestamp / 1_000_000 // sensor timestamps share the elapsed-realtime base
-        detector.onAcceleration(atMs, g)?.let(::onCrash)
-        if (g > _peakG.value) _peakG.value = g
+        // Sensor timestamps share the elapsed-realtime base.
+        val v = event.values
+        val r = when (event.sensor.type) {
+            Sensor.TYPE_ACCELEROMETER -> detector.onAccel(event.timestamp, v[0], v[1], v[2])
+            Sensor.TYPE_GYROSCOPE -> detector.onGyro(event.timestamp, v[0], v[1], v[2])
+            Sensor.TYPE_PRESSURE -> detector.onPressure(event.timestamp, v[0].toDouble())
+            else -> null
+        }
+        handle(r)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -174,23 +206,29 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
         if (!location.hasSpeed()) return
         val kmh = location.speed * 3.6
         _speedKmh.value = kmh
-        detector.onSpeed(location.elapsedRealtimeNanos / 1_000_000, kmh)?.let(::onCrash)
+        handle(detector.onLocation(location.elapsedRealtimeNanos, kmh, if (location.hasBearing()) location.bearing.toDouble() else null))
     }
 
     override fun onProviderDisabled(provider: String) = Unit
     override fun onProviderEnabled(provider: String) = Unit
 
-    private fun onCrash(event: CrashEvent) {
+    private fun handle(result: CandidateResult?) {
+        result ?: return
+        val record = EventRecord.from(result, System.currentTimeMillis())
+        logWriter.execute { CrashGuardApp.instance.events.append(record) }
+        if (!result.fired) return
+        val f = result.features
         val reason = String.format(
-            Locale.US, "%.1f g at %.0f km/h%s", event.peakG, event.speedBeforeKmh,
-            if (event.loudSound) " + loud bang" else "",
+            Locale.US, "%d%% · %.1f g · %s km/h · %s",
+            (result.score.probability * 100).toInt(), f.peakG,
+            f.speedAtImpactKmh?.let { "%.0f".format(Locale.US, it) } ?: "?", f.direction,
         )
         scope.launch { AlertController.trigger(this@DrivingService, dryRun = false, reason = reason) }
     }
 
     private fun startSound() {
         if (sound != null) return
-        val monitor = SoundMonitor { at, db -> handler.post { detector.onSound(at, db)?.let(::onCrash) } }
+        val monitor = SoundMonitor { frame -> handler.post { handle(detector.onSound(frame)) } }
         if (monitor.start()) sound = monitor
     }
 
@@ -204,9 +242,15 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
         stopSound()
         try { getSystemService(SensorManager::class.java).unregisterListener(this) } catch (_: Exception) {}
         try { getSystemService(LocationManager::class.java).removeUpdates(this) } catch (_: Exception) {}
+        fusedCallback?.let { cb -> try { LocationServices.getFusedLocationProviderClient(this).removeLocationUpdates(cb) } catch (_: Throwable) {} }
         handler.removeCallbacksAndMessages(null)
         thread.quitSafely()
+        logWriter.shutdown()
         wakeLock?.let { if (it.isHeld) it.release() }
+        val app = applicationContext
+        CoroutineScope(Dispatchers.Default).launch {
+            if (!CrashGuardApp.instance.settings.current().autoStart) AutoStart.unregister(app)
+        }
         _running.value = false
         _autoStarted.value = false
         _speedKmh.value = 0.0
@@ -222,7 +266,6 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
     companion object {
         const val ACTION_STOP = "dev.sahilkashid.crashguard.STOP_DRIVING"
         const val EXTRA_AUTO = "auto"
-        private const val SAMPLE_PERIOD_US = 10_000 // 100 Hz
 
         private val _running = MutableStateFlow(false)
         val running: StateFlow<Boolean> = _running
@@ -230,8 +273,8 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
         val autoStarted: StateFlow<Boolean> = _autoStarted
         private val _speedKmh = MutableStateFlow(0.0)
         val speedKmh: StateFlow<Double> = _speedKmh
-        private val _peakG = MutableStateFlow(0.0)
-        val peakG: StateFlow<Double> = _peakG
+        private val _sensors = MutableStateFlow<List<String>>(emptyList())
+        val sensors: StateFlow<List<String>> = _sensors
 
         fun start(context: Context, auto: Boolean) {
             ContextCompat.startForegroundService(

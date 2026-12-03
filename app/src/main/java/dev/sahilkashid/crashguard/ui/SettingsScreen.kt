@@ -39,9 +39,11 @@ import androidx.compose.ui.unit.dp
 import dev.sahilkashid.crashguard.alert.EmergencyNumbers
 import dev.sahilkashid.crashguard.data.EmergencyContact
 import dev.sahilkashid.crashguard.data.Settings
-import dev.sahilkashid.crashguard.detection.CrashThresholds
+import dev.sahilkashid.crashguard.detection.AlertDefaults
+import dev.sahilkashid.crashguard.detection.Sensitivity
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import dev.sahilkashid.crashguard.ui.theme.Palette
-import java.util.Locale
 
 @Composable
 fun SettingsScreen(
@@ -50,9 +52,12 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onAddContact: () -> Unit,
     onRemoveContact: (EmergencyContact) -> Unit,
+    onMoveContact: (Int, Int) -> Unit,
+    onRounds: (Int) -> Unit,
+    onFinalCall: (Boolean) -> Unit,
     onCallNumber: (String) -> Unit,
     onCountdown: (Int) -> Unit,
-    onImpactG: (Double) -> Unit,
+    onSensitivity: (Sensitivity) -> Unit,
     onSound: (Boolean) -> Unit,
     onAutoStart: (Boolean) -> Unit,
     onReset: () -> Unit,
@@ -69,22 +74,38 @@ fun SettingsScreen(
                 Text("Settings", style = MaterialTheme.typography.headlineLarge)
             }
 
-            Card("CONTACTS") {
-                settings.contacts.forEach { c ->
+            Card("CALL ORDER") {
+                settings.contacts.forEachIndexed { i, c ->
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("${i + 1}", style = MaterialTheme.typography.headlineLarge, color = Palette.Mint, modifier = Modifier.width(36.dp))
                         Column(Modifier.weight(1f)) {
                             Text(c.name.ifBlank { c.number }, style = MaterialTheme.typography.titleMedium)
                             Text(c.number, style = MaterialTheme.typography.bodyMedium, color = Palette.Muted)
                         }
-                        Text("✕", color = Palette.Coral, style = MaterialTheme.typography.titleLarge,
-                            modifier = Modifier.clip(RoundedCornerShape(50)).clickable { onRemoveContact(c) }.padding(10.dp))
+                        IconText("▲", enabled = i > 0) { onMoveContact(i, i - 1) }
+                        IconText("▼", enabled = i < settings.contacts.size - 1) { onMoveContact(i, i + 1) }
+                        IconText("✕", color = Palette.Coral) { onRemoveContact(c) }
                     }
                 }
                 Spacer(Modifier.height(6.dp))
                 Pill("+ ADD CONTACT", Modifier.fillMaxWidth(), color = Palette.Mint, textColor = Palette.Night, onClick = onAddContact)
             }
 
-            Card("CALL") {
+            Card("ROUNDS") {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(1, 2, 3, 5).forEach { r ->
+                        val on = settings.callRounds == r
+                        val bg by animateColorAsState(if (on) Palette.Mint else Palette.Glass, tween(350), label = "r")
+                        val fg by animateColorAsState(if (on) Palette.Night else Palette.Text, tween(350), label = "rt")
+                        Pill("$r×", Modifier.weight(1f), color = bg, textColor = fg) { onRounds(r) }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Calls everyone in order, up to this many times, until someone stays on the line", style = MaterialTheme.typography.bodyMedium, color = Palette.Muted)
+            }
+
+            Card("FINALLY CALL") {
+                Toggle("Last step", "After all rounds", settings.finalCall, onFinalCall)
                 var number by remember { mutableStateOf(settings.callNumber) }
                 OutlinedTextField(
                     value = number,
@@ -113,22 +134,25 @@ fun SettingsScreen(
                     value = v,
                     onValueChange = { v = (it / 5).toInt() * 5f },
                     onValueChangeFinished = { onCountdown(v.toInt()) },
-                    valueRange = CrashThresholds.COUNTDOWN_MIN_S.toFloat()..CrashThresholds.COUNTDOWN_MAX_S.toFloat(),
+                    valueRange = AlertDefaults.COUNTDOWN_MIN_S.toFloat()..AlertDefaults.COUNTDOWN_MAX_S.toFloat(),
                     colors = sliderColors(),
                 )
             }
 
-            Card("IMPACT THRESHOLD") {
-                var v by remember(settings.impactG) { mutableFloatStateOf(settings.impactG.toFloat()) }
-                Big(String.format(Locale.US, "%.1f g", v))
-                Slider(
-                    value = v,
-                    onValueChange = { v = Math.round(it * 2) / 2f },
-                    onValueChangeFinished = { onImpactG(v.toDouble()) },
-                    valueRange = CrashThresholds.IMPACT_G_MIN.toFloat()..CrashThresholds.IMPACT_G_MAX.toFloat(),
-                    colors = sliderColors(),
+            Card("SENSITIVITY") {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Sensitivity.entries.forEach { level ->
+                        val on = settings.sensitivity == level
+                        val bg by animateColorAsState(if (on) Palette.Mint else Palette.Glass, tween(350), label = "sens")
+                        val fg by animateColorAsState(if (on) Palette.Night else Palette.Text, tween(350), label = "sensText")
+                        Pill(level.label.uppercase(), Modifier.weight(1f), color = bg, textColor = fg) { onSensitivity(level) }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Fires at ${(settings.sensitivity.fireProbability * 100).toInt()}% crash score",
+                    style = MaterialTheme.typography.bodyMedium, color = Palette.Muted,
                 )
-                Text("Lower = more sensitive", style = MaterialTheme.typography.bodyMedium, color = Palette.Muted)
             }
 
             Card("SIGNALS") {
@@ -154,6 +178,16 @@ private fun Card(label: String, content: @Composable () -> Unit) {
         Spacer(Modifier.height(10.dp))
         content()
     }
+}
+
+@Composable
+private fun IconText(text: String, enabled: Boolean = true, color: androidx.compose.ui.graphics.Color = Palette.Lavender, onClick: () -> Unit) {
+    Text(
+        text,
+        color = if (enabled) color else Palette.GlassStrong,
+        style = MaterialTheme.typography.titleLarge,
+        modifier = Modifier.clip(RoundedCornerShape(50)).clickable(enabled = enabled, onClick = onClick).padding(10.dp),
+    )
 }
 
 @Composable

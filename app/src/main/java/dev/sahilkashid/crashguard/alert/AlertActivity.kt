@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -84,7 +85,10 @@ class AlertActivity : ComponentActivity() {
                     when (st) {
                         is AlertState.Counting -> Countdown(st, onOk = { AlertController.cancel(this@AlertActivity) }, onSkip = AlertController::skipCountdown)
                         is AlertState.Sending -> Sending(st.dryRun)
-                        is AlertState.Done -> Result(st.report) { AlertController.dismissResult() }
+                        is AlertState.Done -> {
+                            val chain by CallChainRunner.progress.collectAsState()
+                            Result(st.report, chain, onStop = AlertController::stopCalls) { AlertController.dismissResult() }
+                        }
                         is AlertState.Armed -> Sending(true, "Test fires shortly")
                         AlertState.Idle -> Box(Modifier.fillMaxSize().background(Palette.Wine))
                     }
@@ -135,7 +139,7 @@ private fun Countdown(st: AlertState.Counting, onOk: () -> Unit, onSkip: () -> U
             Spacer(Modifier.height(12.dp))
             val who = st.settings.contacts.size
             Text(
-                "Then: text $who contact${if (who == 1) "" else "s"} · call ${st.settings.callNumber}",
+                "Then: text $who · call ${if (who == 0) st.settings.callNumber else "$who contact${if (who == 1) "" else "s"} × ${st.settings.callRounds}"}",
                 style = MaterialTheme.typography.titleMedium, color = Palette.Text, textAlign = TextAlign.Center,
             )
             Spacer(Modifier.weight(1f))
@@ -169,7 +173,8 @@ private fun Sending(dryRun: Boolean, label: String = if (dryRun) "Building previ
 }
 
 @Composable
-private fun Result(report: DispatchReport, onClose: () -> Unit) {
+private fun Result(report: DispatchReport, chain: ChainProgress?, onStop: () -> Unit, onClose: () -> Unit) {
+    val running = chain != null && chain.end == null
     AuroraBackground(
         colors = if (report.dryRun) listOf(Palette.Indigo, Palette.Abyss, Palette.Plum) else listOf(Palette.Crimson, Palette.Plum),
         base = if (report.dryRun) Palette.Night else Palette.Wine,
@@ -179,8 +184,45 @@ private fun Result(report: DispatchReport, onClose: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(if (report.dryRun) "DRY RUN · NOTHING SENT" else "ALERT SENT", style = MaterialTheme.typography.labelSmall, color = Palette.Lavender)
-            Text(if (report.dryRun) "Would send" else "Sent", style = MaterialTheme.typography.headlineLarge)
-            Block("SMS") {
+            val (title, sub) = when {
+                report.dryRun -> "Would send" to null
+                chain == null -> "Starting calls" to null
+                else -> ChainNotice.text(chain)
+            }
+            Text(title, style = MaterialTheme.typography.headlineLarge)
+            sub?.let { Text(it, style = MaterialTheme.typography.titleMedium, color = Palette.Muted) }
+            if (running) {
+                Pill("STOP CALLS", Modifier.fillMaxWidth().height(72.dp), color = Palette.Coral, textColor = Palette.Wine, onClick = onStop)
+            }
+            Block(if (report.dryRun) "CALL CHAIN · WOULD CALL" else "CALL CHAIN") {
+                if (report.plan.isEmpty()) Text("No one to call", color = Palette.Coral, style = MaterialTheme.typography.titleMedium)
+                val attempts = chain?.attempts.orEmpty()
+                report.plan.forEachIndexed { i, (target, round) ->
+                    val a = attempts.getOrNull(i)
+                    val calling = running && i == attempts.size - 1 && a?.outcome == null
+                    val pulse = if (calling) rememberInfiniteTransition(label = "c").animateFloat(0.4f, 1f, infiniteRepeatable(tween(500), RepeatMode.Reverse), label = "a").value else 1f
+                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (round == 0) "END" else "R$round", style = MaterialTheme.typography.labelSmall, color = Palette.Lavender, modifier = Modifier.width(40.dp))
+                        Text(target.name.ifBlank { target.number }, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        val note = when {
+                            report.dryRun -> if (target.emergency) "opens dialer" else "speaker"
+                            calling -> "calling…"
+                            a?.outcome != null -> a.outcome.label + (a.connectedS?.let { " ${it}s" } ?: "")
+                            else -> ""
+                        }
+                        Text(
+                            note,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = when {
+                                calling -> Palette.Coral.copy(alpha = pulse)
+                                a?.outcome == CallOutcome.CONNECTED -> Palette.Mint
+                                else -> Palette.Muted
+                            },
+                        )
+                    }
+                }
+            }
+            Block("SMS · WRITTEN RECORD") {
                 if (report.sms.isEmpty()) {
                     Text("No contacts chosen", color = Palette.Coral, style = MaterialTheme.typography.titleMedium)
                 }
@@ -192,11 +234,7 @@ private fun Result(report: DispatchReport, onClose: () -> Unit) {
                 }
             }
             Block("MESSAGE") { Text(report.message, style = MaterialTheme.typography.bodyMedium) }
-            Block("CALL") {
-                Text(report.callNumber.ifBlank { "—" }, style = MaterialTheme.typography.headlineLarge, color = Palette.Mint)
-                Text(report.callNote, style = MaterialTheme.typography.bodyMedium, color = if (report.callOk) Palette.Muted else Palette.Coral)
-            }
-            Pill("CLOSE", Modifier.fillMaxWidth(), color = Palette.Mint, textColor = Palette.Night, onClick = onClose)
+            if (!running) Pill("CLOSE", Modifier.fillMaxWidth(), color = Palette.Mint, textColor = Palette.Night, onClick = onClose)
         }
     }
 }

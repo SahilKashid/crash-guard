@@ -32,5 +32,15 @@ class ContactsCodecTest {
         assertEquals("112", s.callNumber)
         assertEquals(30, s.countdownSeconds)
         assertEquals(false, s.autoStart)
+        assertEquals(3, s.callRounds)
+        assertEquals(true, s.finalCall)
+    }
+
+    @Test
+    fun moveReordersForCallPriority() {
+        val a = EmergencyContact("A", "1"); val b = EmergencyContact("B", "2"); val c = EmergencyContact("C", "3")
+        assertEquals(listOf(b, a, c), ContactsCodec.move(listOf(a, b, c), 1, 0))
+        assertEquals(listOf(b, c, a), ContactsCodec.move(listOf(a, b, c), 0, 9))
+        assertEquals(listOf(a, b, c), ContactsCodec.move(listOf(a, b, c), 5, 0))
     }
 }

@@ -1,187 +1,251 @@
 package dev.sahilkashid.crashguard.detection
 
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
+import kotlin.math.sqrt
 
-data class DetectorConfig(
-    val impactG: Double = CrashThresholds.IMPACT_G,
-    val impactGWithSound: Double = CrashThresholds.IMPACT_G_WITH_SOUND,
-    val loudSoundDbfs: Double = CrashThresholds.LOUD_SOUND_DBFS,
-    val soundPairingWindowMs: Long = CrashThresholds.SOUND_PAIRING_WINDOW_MS,
-    val preImpactMinSpeedKmh: Double = CrashThresholds.PRE_IMPACT_MIN_SPEED_KMH,
-    val preImpactLookbackMs: Long = CrashThresholds.PRE_IMPACT_LOOKBACK_MS,
-    val stoppedSpeedKmh: Double = CrashThresholds.STOPPED_SPEED_KMH,
-    val speedDropWindowMs: Long = CrashThresholds.SPEED_DROP_WINDOW_MS,
-    val stationaryConfirmMs: Long = CrashThresholds.STATIONARY_CONFIRM_MS,
+private const val G = 9.80665
+private const val MS = 1_000_000L
+private const val S = 1_000_000_000L
+
+data class SpeedFix(val tNs: Long, val kmh: Double, val bearingDeg: Double?)
+
+/** One finished candidate: fired or not, with the reasons. */
+data class CandidateResult(
+    val features: CrashFeatures,
+    val score: Score,
+    val sensitivity: Sensitivity,
+    val fired: Boolean,
+    val verdict: String,
+    val triggerAtNs: Long,
 )
-
-/** What the detector saw when it decided a crash is likely. */
-data class CrashEvent(
-    val impactAtMs: Long,
-    val peakG: Double,
-    val speedBeforeKmh: Double,
-    val loudSound: Boolean,
-    val confirmedAtMs: Long,
-)
-
-sealed interface DetectorPhase {
-    /** Watching. */
-    data object Idle : DetectorPhase
-
-    /** Big impact while moving; waiting for the speed to collapse. */
-    data class Impact(
-        val atMs: Long,
-        val peakG: Double,
-        val speedBeforeKmh: Double,
-        val loudSound: Boolean,
-    ) : DetectorPhase
-
-    /** Impact then stop; waiting to see the phone stay stationary. */
-    data class Stopped(val impact: Impact, val stoppedAtMs: Long) : DetectorPhase
-
-    /** Fired. Ignores input until [CrashDetector.reset]. */
-    data class Fired(val event: CrashEvent) : DetectorPhase
-}
 
 /**
- * Pure fusion state machine. Feed it sensor samples on one clock; it returns a
- * [CrashEvent] exactly once per suspected crash.
- *
- * A crash needs all of:
- *  1. an impact spike (>= impactG, or >= impactGWithSound next to a loud bang),
- *  2. speed >= preImpactMinSpeedKmh within the lookback before the impact,
- *  3. speed falling to <= stoppedSpeedKmh within speedDropWindowMs after it,
- *  4. no movement above stoppedSpeedKmh for stationaryConfirmMs after the stop.
- *
- * A dropped phone fails (2) when parked and (3) while driving; hard braking
- * fails (1); an impact followed by driving on fails (4).
+ * Crash detector. Raw sensor streams go into ring buffers; a cheap trigger (impact
+ * spike or fast rotation) opens a candidate; once the post-impact windows have
+ * filled, features are extracted and scored by [CrashClassifier]. Pure Kotlin, one
+ * thread, one clock (elapsed-realtime nanoseconds), so it runs the same in tests.
  */
-class CrashDetector(config: DetectorConfig = DetectorConfig()) {
-    var config: DetectorConfig = config
+class CrashDetector(config: DetectionConfig = DetectionConfig()) {
+    var config: DetectionConfig = config
         private set
 
-    var phase: DetectorPhase = DetectorPhase.Idle
-        private set
+    private val accel = Vec3Ring(16_384)
+    private val gyro = Vec3Ring(16_384)
+    private val pressure = ScalarRing(2_048)
+    private val sound = ArrayDeque<SoundFrame>()
+    private val speeds = ArrayDeque<SpeedFix>()
+    private val heading = HeadingAxis()
 
-    private val speeds = ArrayDeque<Pair<Long, Double>>()
-    private var lastLoudSoundAtMs: Long? = null
-    private var lastNearImpact: Pair<Long, Double>? = null
+    private var gravityLp: V3? = null
+    /** Much slower gravity estimate, so a sustained speed-up or braking isn't absorbed into it. */
+    private var gravitySlow: V3? = null
+    private var lastAccelNs = -1L
+    private var lastGyroNs = -1L
+    private var rotationAccumDeg = 0.0
+    private var inVehicle = false
+    private var sawGyro = false
 
-    fun updateConfig(newConfig: DetectorConfig) {
-        config = newConfig
+    private class Candidate(val t0: Long, val trigger: String, val gate: Boolean, val inVehicle: Boolean) {
+        var lastTriggerNs = t0
+        var secondary = 0
+        var impact: ImpactPart? = null
+        var stoppedAtNs: Long? = null
     }
 
+    private var candidate: Candidate? = null
+    var fired: CandidateResult? = null
+        private set
+
+    val busy: Boolean get() = candidate != null
+
+    fun updateConfig(c: DetectionConfig) { config = c }
+
+    /** Re-arms after an alert has been handled. Sensor history is kept. */
     fun reset() {
-        phase = DetectorPhase.Idle
-        lastLoudSoundAtMs = null
-        lastNearImpact = null
+        candidate = null
+        fired = null
+        rotationAccumDeg = 0.0
     }
 
-    fun onAcceleration(atMs: Long, linearG: Double): CrashEvent? {
-        when (val current = phase) {
-            is DetectorPhase.Fired -> return null
-            is DetectorPhase.Impact -> {
-                if (linearG > current.peakG) phase = current.copy(peakG = linearG)
-                return null
-            }
-            is DetectorPhase.Stopped -> return null
-            DetectorPhase.Idle -> Unit
-        }
-        if (linearG >= config.impactGWithSound) lastNearImpact = atMs to linearG
-        val soundNearby = lastLoudSoundAtMs?.let { atMs - it in 0..config.soundPairingWindowMs } == true
-        val bar = if (soundNearby) config.impactGWithSound else config.impactG
-        if (linearG >= bar) startImpact(atMs, linearG, soundNearby)
-        return null
+    fun onVehicle(inVehicle: Boolean) { this.inVehicle = inVehicle }
+
+    /** Raw accelerometer, m/s², gravity included. */
+    fun onAccel(tNs: Long, x: Float, y: Float, z: Float): CandidateResult? {
+        accel.add(tNs, x, y, z)
+        val raw = V3(x.toDouble(), y.toDouble(), z.toDouble())
+        val g = gravityLp
+        val dt = if (lastAccelNs < 0) 0.0 else (tNs - lastAccelNs) / 1e9
+        lastAccelNs = tNs
+        gravityLp = if (g == null) raw else g + (raw - g) * (dt / (1.0 + dt))
+        val gs = gravitySlow
+        gravitySlow = if (gs == null) raw else gs + (raw - gs) * (dt / (config.headingGravityTauS + dt))
+        val lin = (raw - (g ?: raw)).norm / G
+        if (lin >= config.triggerG) trigger(tNs, "impact", lin)
+        return advance(tNs)
     }
 
-    fun onSound(atMs: Long, peakDbfs: Double): CrashEvent? {
-        if (peakDbfs < config.loudSoundDbfs) return null
-        lastLoudSoundAtMs = atMs
-        when (val current = phase) {
-            is DetectorPhase.Impact -> {
-                if (atMs - current.atMs <= config.soundPairingWindowMs) {
-                    phase = current.copy(loudSound = true)
-                }
-            }
-            DetectorPhase.Idle -> {
-                // The bang can reach the mic just after the jolt reaches the accelerometer.
-                val near = lastNearImpact
-                if (near != null && atMs - near.first in 0..config.soundPairingWindowMs) {
-                    startImpact(near.first, near.second, loudSound = true)
-                }
-            }
-            else -> Unit
-        }
-        return null
+    /** Gyroscope, rad/s. */
+    fun onGyro(tNs: Long, x: Float, y: Float, z: Float): CandidateResult? {
+        sawGyro = true
+        gyro.add(tNs, x, y, z)
+        val dt = if (lastGyroNs < 0) 0.0 else ((tNs - lastGyroNs).coerceAtMost(100 * MS)) / 1e9
+        lastGyroNs = tNs
+        val w = sqrt((x * x + y * y + z * z).toDouble())
+        rotationAccumDeg = rotationAccumDeg * exp(-dt / config.rotationDecayS) + Math.toDegrees(w * dt)
+        if (rotationAccumDeg >= config.rotationTriggerDeg) trigger(tNs, "rotation", 0.0)
+        return advance(tNs)
     }
 
-    fun onSpeed(atMs: Long, speedKmh: Double): CrashEvent? {
-        speeds.addLast(atMs to speedKmh)
-        pruneSpeeds(atMs)
-        return when (val current = phase) {
-            DetectorPhase.Idle, is DetectorPhase.Fired -> null
-            is DetectorPhase.Impact -> {
-                if (atMs - current.atMs > config.speedDropWindowMs) {
-                    phase = DetectorPhase.Idle // kept driving: a dropped phone or a pothole
-                } else if (speedKmh <= config.stoppedSpeedKmh) {
-                    phase = DetectorPhase.Stopped(current, atMs)
-                    return confirmIfDue(atMs)
-                }
-                null
-            }
-            is DetectorPhase.Stopped -> {
-                if (speedKmh > config.stoppedSpeedKmh) {
-                    phase = DetectorPhase.Idle // moving again
-                    null
+    fun onPressure(tNs: Long, hPa: Double): CandidateResult? {
+        pressure.add(tNs, hPa)
+        return advance(tNs)
+    }
+
+    fun onSound(frame: SoundFrame): CandidateResult? {
+        sound.addLast(frame)
+        while (sound.isNotEmpty() && frame.tNs - sound.first().tNs > 8 * S) sound.removeFirst()
+        return advance(frame.tNs)
+    }
+
+    fun onLocation(tNs: Long, kmh: Double, bearingDeg: Double?): CandidateResult? {
+        val prev = speeds.lastOrNull()
+        speeds.addLast(SpeedFix(tNs, kmh, bearingDeg))
+        while (speeds.isNotEmpty() && tNs - speeds.first().tNs > 90 * S) speeds.removeFirst()
+        // Learn only in normal driving; an impact would teach it the wrong way round.
+        if (prev != null && candidate == null && fired == null && tNs - prev.tNs in 1..(2 * S)) learnHeading(prev, tNs, kmh)
+        candidate?.let { c ->
+            if (tNs > c.t0) {
+                if (kmh <= config.stoppedKmh) {
+                    if (c.stoppedAtNs == null) c.stoppedAtNs = tNs
                 } else {
-                    confirmIfDue(atMs)
+                    c.stoppedAtNs = null
                 }
             }
         }
+        return advance(tNs)
     }
 
-    /** Call about once a second so timeouts and confirmation fire without new GPS fixes. */
-    fun onTick(atMs: Long): CrashEvent? {
-        return when (val current = phase) {
-            is DetectorPhase.Impact -> {
-                if (atMs - current.atMs > config.speedDropWindowMs) phase = DetectorPhase.Idle
-                null
-            }
-            is DetectorPhase.Stopped -> confirmIfDue(atMs)
-            else -> null
+    fun onTick(tNs: Long): CandidateResult? = advance(tNs)
+
+    private fun learnHeading(prev: SpeedFix, tNs: Long, kmh: Double) {
+        val g = gravitySlow ?: return
+        val m = FeatureExtractor.mean(accel, prev.tNs, tNs) ?: return
+        val dvdt = (kmh - prev.kmh) / 3.6 / ((tNs - prev.tNs) / 1e9)
+        heading.observe(g, m - g, dvdt)
+    }
+
+    private fun gate(tNs: Long): Boolean =
+        inVehicle || speeds.any { tNs - it.tNs <= config.gateSpeedLookbackMs * MS && it.kmh >= config.gateSpeedKmh }
+
+    private fun trigger(tNs: Long, kind: String, linG: Double) {
+        if (fired != null) return
+        val c = candidate
+        if (c != null) {
+            if (tNs - c.lastTriggerNs > 300 * MS) c.secondary++
+            c.lastTriggerNs = tNs
+            return
         }
+        val gate = gate(tNs)
+        if (!gate && !(kind == "impact" && linG >= config.logGateRejectsAboveG)) return
+        candidate = Candidate(tNs, kind, gate, inVehicle)
+        if (kind == "rotation") rotationAccumDeg = 0.0
     }
 
-    private fun startImpact(atMs: Long, g: Double, loudSound: Boolean) {
-        val before = maxSpeedBetween(atMs - config.preImpactLookbackMs, atMs) ?: return
-        if (before < config.preImpactMinSpeedKmh) return
-        phase = DetectorPhase.Impact(atMs, g, before, loudSound)
+    private fun advance(tNs: Long): CandidateResult? {
+        val c = candidate ?: return null
+        if (c.impact == null) {
+            if (tNs < c.t0 + config.featuresReadyMs * MS) return null
+            c.impact = FeatureExtractor.impact(c.t0, accel, gyro, pressure, sound.toList(), config)
+            if (!c.gate) return finish(c, tNs)
+        }
+        val movingAfter = speeds.filter { it.tNs >= c.t0 + config.movingAfterMinDelayMs * MS }.maxOfOrNull { it.kmh }
+        val stopped = c.stoppedAtNs
+        val done = (stopped != null && tNs - stopped >= config.stillConfirmMs * MS) ||
+            (movingAfter != null && movingAfter >= config.weights.movingAfter.ramp.hi) ||
+            tNs >= c.t0 + config.decisionDeadlineMs * MS
+        return if (done) finish(c, tNs) else null
     }
 
-    private fun confirmIfDue(atMs: Long): CrashEvent? {
-        val stopped = phase as? DetectorPhase.Stopped ?: return null
-        if (atMs - stopped.stoppedAtMs < config.stationaryConfirmMs) return null
-        val impact = stopped.impact
-        val event = CrashEvent(
-            impactAtMs = impact.atMs,
-            peakG = impact.peakG,
-            speedBeforeKmh = impact.speedBeforeKmh,
-            loudSound = impact.loudSound,
-            confirmedAtMs = atMs,
+    private fun finish(c: Candidate, tNs: Long): CandidateResult {
+        val imp = c.impact!!
+        val latest = speeds.lastOrNull()
+        val gpsFresh = latest != null && tNs - latest.tNs <= config.gpsFreshMs * MS && latest.tNs > c.t0
+        val atImpact = speeds.filter { it.tNs in (c.t0 - config.speedAtImpactMaxAgeMs * MS)..(c.t0 + 500 * MS) }.maxOfOrNull { it.kmh }
+        val after = if (gpsFresh) latest!!.kmh else null
+        val movingAfter = speeds.filter { it.tNs >= c.t0 + config.movingAfterMinDelayMs * MS }.maxOfOrNull { it.kmh }
+        val drop = if (atImpact != null && atImpact >= config.stoppedKmh && after != null) {
+            ((atImpact - after) / atImpact).coerceIn(0.0, 1.0)
+        } else {
+            null
+        }
+        val stopped = c.stoppedAtNs
+        val still = if (gpsFresh) {
+            if (stopped != null) (tNs - stopped) / 1e9 else 0.0
+        } else {
+            imuStillSeconds(tNs)
+        }
+        val pre = speeds.lastOrNull { it.tNs in (c.t0 - 3 * S)..c.t0 && it.kmh >= 10 && it.bearingDeg != null }?.bearingDeg
+        val headingChange = pre?.let { p ->
+            speeds.filter { it.tNs in (c.t0 + 1)..(c.t0 + 4 * S) && it.kmh >= 8 && it.bearingDeg != null }
+                .maxOfOrNull { bearingDiff(p, it.bearingDeg!!) }
+        }
+        val gNow = imp.gravityBefore
+        val features = CrashFeatures(
+            trigger = c.trigger,
+            peakG = imp.peakG,
+            deltaVKmh = imp.deltaVKmh,
+            jerkGps = imp.jerkGps,
+            durationMs = imp.durationMs,
+            horizontalFrac = imp.horizontalFrac,
+            lateral = heading.lateralness(imp.impactVector, gNow),
+            direction = heading.direction(imp.impactVector, gNow),
+            rotationDeg = imp.rotationDeg,
+            orientationDeg = imp.orientationDeg,
+            freeFallMs = imp.freeFallMs,
+            pressureHpa = imp.pressureHpa,
+            loudnessDbfs = imp.loudnessDbfs,
+            soundShape = imp.soundShape,
+            speedAtImpactKmh = atImpact,
+            speedAfterKmh = after,
+            movingAfterKmh = movingAfter,
+            speedDropFrac = drop,
+            headingChangeDeg = headingChange,
+            stillAfterS = still,
+            secondaryImpacts = c.secondary,
+            inVehicle = c.inVehicle,
+            gatePassed = c.gate,
+            accelHz = imp.accelHz,
+            gyroAvailable = sawGyro,
         )
-        phase = DetectorPhase.Fired(event)
-        return event
-    }
-
-    private fun maxSpeedBetween(fromMs: Long, toMs: Long): Double? {
-        var best: Double? = null
-        for ((t, v) in speeds) {
-            if (t in fromMs..toMs) best = max(best ?: v, v)
+        val score = CrashClassifier.score(features, config.weights)
+        val fire = c.gate && score.probability >= config.sensitivity.fireProbability
+        val verdict = when {
+            !c.gate -> "not in a vehicle"
+            fire -> "fired"
+            movingAfter != null && movingAfter >= config.weights.movingAfter.ramp.hi -> "kept driving"
+            else -> "below threshold"
         }
-        return best
+        val result = CandidateResult(features, score, config.sensitivity, fire, verdict, c.t0)
+        candidate = null
+        if (fire) fired = result
+        return result
     }
 
-    private fun pruneSpeeds(nowMs: Long) {
-        val keep = config.preImpactLookbackMs + config.speedDropWindowMs + config.stationaryConfirmMs
-        while (speeds.isNotEmpty() && nowMs - speeds.first().first > keep) speeds.removeFirst()
+    /** Seconds, counting back from now, that the phone has been motionless. */
+    private fun imuStillSeconds(tNs: Long): Double {
+        var s = 0
+        while (s < 8) {
+            val std = FeatureExtractor.magnitudeStdG(accel, tNs - (s + 1) * S, tNs - s * S) ?: break
+            if (std > config.stillAccelStdG) break
+            s++
+        }
+        return s.toDouble()
+    }
+
+    private fun bearingDiff(a: Double, b: Double): Double {
+        val d = abs(a - b) % 360
+        return if (d > 180) 360 - d else d
     }
 }

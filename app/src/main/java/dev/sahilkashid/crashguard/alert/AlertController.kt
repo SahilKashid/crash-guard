@@ -59,8 +59,12 @@ object AlertController {
         }
     }
 
+    /** Stop the call chain (result screen or notification). The current call isn't hung up. */
+    fun stopCalls() = CallChainRunner.stop()
+
     /** "I'm OK". */
     fun cancel(context: Context) {
+        CallChainRunner.stop()
         job?.cancel()
         job = null
         finish(context.applicationContext)
@@ -73,14 +77,18 @@ object AlertController {
     }
 
     fun dismissResult() {
-        if (_state.value is AlertState.Done) _state.value = AlertState.Idle
+        if (CallChainRunner.running) return
+        if (_state.value is AlertState.Done) {
+            CallChainRunner.clear()
+            _state.value = AlertState.Idle
+        }
     }
 
     private suspend fun run(app: Context, dryRun: Boolean, reason: String) {
         val settings = CrashGuardApp.instance.settings.current()
         val total = settings.countdownSeconds
         val endsAt = System.currentTimeMillis() + total * 1000L
-        acquireWake(app, total * 1000L + 5 * 60_000)
+        acquireWake(app, total * 1000L + 30 * 60_000) // countdown + a full call chain
         _state.value = AlertState.Counting(dryRun, endsAt, total, settings, reason)
         LocationCache.refresh(app)
         Siren.start(app)
@@ -99,14 +107,15 @@ object AlertController {
         Siren.stop(app)
         Notifications.cancel(app, Notifications.ID_ALERT)
         _state.value = AlertState.Sending(dryRun)
-        val report = withContext(Dispatchers.IO) { Dispatcher.dispatch(app, settings, dryRun) }
+        // SMS first: a written record with the location. Then calls, the primary alert.
+        val report = withContext(Dispatchers.IO) { Dispatcher.sendSms(app, settings, dryRun) }
         _state.value = AlertState.Done(report)
         if (!dryRun) {
-            val sent = report.sms.count { it.ok }
-            Notifications.post(
-                app, Notifications.ID_RESULT,
-                Notifications.result(app, "Emergency alert sent", "Texted $sent of ${report.sms.size} contacts. Call: ${report.callNote}."),
-            )
+            try {
+                CallChainRunner.run(app, Dispatcher.buildChain(settings))
+            } finally {
+                Notifications.cancel(app, Notifications.ID_ALERT)
+            }
         }
         releaseWake()
     }

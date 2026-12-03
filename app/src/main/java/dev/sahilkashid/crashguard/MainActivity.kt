@@ -49,11 +49,17 @@ import dev.sahilkashid.crashguard.ui.Checks
 import dev.sahilkashid.crashguard.ui.HomeScreen
 import dev.sahilkashid.crashguard.ui.SettingsScreen
 import dev.sahilkashid.crashguard.ui.SetupScreen
+import dev.sahilkashid.crashguard.ui.EventsScreen
+import dev.sahilkashid.crashguard.ui.shareEvents
+import dev.sahilkashid.crashguard.data.EventRecord
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.LaunchedEffect
 import dev.sahilkashid.crashguard.ui.theme.CrashGuardTheme
 import dev.sahilkashid.crashguard.ui.theme.Palette
 import kotlinx.coroutines.launch
 
-private enum class Screen { Home, Setup, Settings }
+private enum class Screen { Home, Setup, Settings, Events }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,7 +86,14 @@ private fun App() {
     val running by DrivingService.running.collectAsState()
     val auto by DrivingService.autoStarted.collectAsState()
     val speed by DrivingService.speedKmh.collectAsState()
+    val sensors by DrivingService.sensors.collectAsState()
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
+    val eventLog = CrashGuardApp.instance.events
+    val eventVersion by eventLog.version.collectAsState()
+    var events by remember { mutableStateOf<List<EventRecord>>(emptyList()) }
+    LaunchedEffect(eventVersion, screen) {
+        if (screen == Screen.Events) events = withContext(Dispatchers.IO) { eventLog.read() }
+    }
     var refresh by remember { mutableIntStateOf(0) }
     val asked = remember { mutableSetOf<String>() }
     var pendingAfterGrant by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -162,6 +175,14 @@ private fun App() {
                 running = running,
                 auto = auto,
                 speedKmh = speed,
+                signals = sensors.mapNotNull {
+                    when {
+                        it.endsWith("accelerometer") -> "ACCEL"
+                        it.endsWith("gyroscope") -> "GYRO"
+                        it.endsWith("pressure") -> "BARO"
+                        else -> null
+                    }
+                }.let { if (s.soundDetection && it.isNotEmpty()) it + "MIC" else it }.joinToString(" · "),
                 setupDone = required.count { it.ok == true },
                 setupTotal = required.size,
                 contacts = s.contacts.size,
@@ -181,6 +202,20 @@ private fun App() {
                 },
                 onSetup = { screen = Screen.Setup },
                 onSettings = { screen = Screen.Settings },
+                onEvents = { screen = Screen.Events },
+            )
+            Screen.Events -> EventsScreen(
+                events = events,
+                onBack = { screen = Screen.Home },
+                onExport = {
+                    scope.launch {
+                        val json = withContext(Dispatchers.IO) { eventLog.exportJson() }
+                        try { shareEvents(context, json) } catch (_: Exception) {
+                            Toast.makeText(context, "Couldn't export", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onClear = { scope.launch(Dispatchers.IO) { eventLog.clear() } },
             )
             Screen.Setup -> SetupScreen(checks, ::act) { screen = Screen.Home }
             Screen.Settings -> SettingsScreen(
@@ -193,9 +228,12 @@ private fun App() {
                     }
                 },
                 onRemoveContact = { scope.launch { repo.removeContact(it) } },
+                onMoveContact = { from, to -> scope.launch { repo.moveContact(from, to) } },
+                onRounds = { scope.launch { repo.setRounds(it) } },
+                onFinalCall = { scope.launch { repo.setFinalCall(it) } },
                 onCallNumber = { scope.launch { repo.setCallNumber(it) } },
                 onCountdown = { scope.launch { repo.setCountdown(it) } },
-                onImpactG = { scope.launch { repo.setImpactG(it) } },
+                onSensitivity = { scope.launch { repo.setSensitivity(it) } },
                 onSound = { on ->
                     if (on) {
                         request(listOf(Manifest.permission.RECORD_AUDIO)) { scope.launch { repo.setSound(true) } }

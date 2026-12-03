@@ -1,0 +1,111 @@
+package dev.sahilkashid.crashguard.detection
+
+/**
+ * Every detection threshold, window and classifier weight lives here.
+ * Time is nanoseconds on the elapsed-realtime clock unless a name says otherwise.
+ * Accelerations are in g, speeds in km/h, rotation in degrees, pressure in hPa.
+ */
+enum class Sensitivity(val label: String, val fireProbability: Double) {
+    LOW("Low", 0.85),
+    NORMAL("Normal", 0.70),
+    HIGH("High", 0.50),
+    ;
+
+    companion object {
+        fun parse(name: String?): Sensitivity = entries.firstOrNull { it.name == name } ?: NORMAL
+    }
+}
+
+/** A linear ramp: 0 at or below [lo], 1 at or above [hi]. */
+data class Ramp(val lo: Double, val hi: Double) {
+    fun of(v: Double): Double = if (hi == lo) (if (v >= hi) 1.0 else 0.0) else ((v - lo) / (hi - lo)).coerceIn(0.0, 1.0)
+}
+
+/** One term of the score: weight × ramp(feature). Negative weights are guards. */
+data class Term(val weight: Double, val ramp: Ramp)
+
+data class Weights(
+    val bias: Double = -6.0,
+    val peak: Term = Term(2.0, Ramp(2.5, 8.0)),               // g
+    val deltaV: Term = Term(3.0, Ramp(4.0, 20.0)),            // km/h, integrated over the pulse
+    val jerk: Term = Term(0.3, Ramp(150.0, 1500.0)),          // g/s
+    val duration: Term = Term(1.5, Ramp(30.0, 120.0)),        // ms of the pulse above 1 g
+    val horizontal: Term = Term(0.8, Ramp(0.5, 0.9)),         // fraction of the pulse not along gravity
+    val lateral: Term = Term(1.0, Ramp(0.5, 0.9)),            // |sin| vs. the learned forward axis (side impact)
+    val rotation: Term = Term(2.0, Ramp(90.0, 270.0)),        // degrees turned within the window (rollover)
+    val orientation: Term = Term(0.7, Ramp(30.0, 150.0)),     // degrees the phone ended up tilted
+    val pressure: Term = Term(1.5, Ramp(0.3, 2.0)),           // hPa rise (airbag / cabin pressure)
+    val loudness: Term = Term(0.8, Ramp(-12.0, -1.0)),        // dBFS peak
+    val soundShape: Term = Term(0.7, Ramp(0.3, 0.8)),         // 0..1 crash-like spectrum + onset
+    val speedAtImpact: Term = Term(1.5, Ramp(15.0, 50.0)),    // km/h just before the impact
+    val speedDrop: Term = Term(2.5, Ramp(0.5, 0.95)),         // fraction of that speed lost afterwards
+    val stillAfter: Term = Term(1.0, Ramp(2.0, 6.0)),         // seconds stopped / motionless afterwards
+    val headingChange: Term = Term(0.5, Ramp(45.0, 120.0)),   // degrees of GPS bearing change (spin)
+    val secondaryImpacts: Term = Term(0.5, Ramp(0.0, 2.0)),   // extra triggers during the event
+    val movingAfter: Term = Term(-4.0, Ramp(10.0, 20.0)),     // km/h still being driven afterwards
+    val freeFall: Term = Term(-5.0, Ramp(60.0, 250.0)),       // ms of free fall before the impact (dropped phone)
+)
+
+data class DetectionConfig(
+    val sensitivity: Sensitivity = Sensitivity.NORMAL,
+    val weights: Weights = Weights(),
+
+    // Triggers that open a candidate.
+    val triggerG: Double = 2.5,
+    val rotationTriggerDeg: Double = 150.0,          // turned within ~1 s
+    val rotationDecayS: Double = 1.0,
+
+    // Impact pulse.
+    val pulseFloorG: Double = 1.0,
+    val pulseGapMs: Double = 15.0,
+    val pulseMaxHalfMs: Double = 300.0,
+    val peakSearchMs: Long = 1_000,                  // strongest sample within this long after the trigger
+    val freeFallG: Double = 0.35,
+    val freeFallLookbackMs: Long = 1_000,
+
+    // Windows around the trigger, ms.
+    val gravityBeforeFromMs: Long = -1_500,
+    val gravityBeforeToMs: Long = -300,
+    val gravityAfterFromMs: Long = 2_000,
+    val gravityAfterToMs: Long = 3_000,
+    val rotationFromMs: Long = -500,
+    val rotationToMs: Long = 3_000,
+    val pressureBaselineFromMs: Long = -5_000,
+    val pressureBaselineToMs: Long = -500,
+    val pressureSpikeToMs: Long = 3_000,
+    val soundFromMs: Long = -500,
+    val soundToMs: Long = 1_500,
+    val soundBackgroundFromMs: Long = -3_500,
+    val featuresReadyMs: Long = 3_200,
+
+    // Context gate.
+    val gateSpeedKmh: Double = 15.0,
+    val gateSpeedLookbackMs: Long = 60_000,
+    val inVehicleFreshMs: Long = 10 * 60_000,
+    val speedAtImpactMaxAgeMs: Long = 2_500,
+
+    // After the impact.
+    val stoppedKmh: Double = 5.0,
+    val movingAfterMinDelayMs: Long = 2_000,
+    val stillConfirmMs: Long = 5_000,
+    val stillAccelStdG: Double = 0.06,
+    val decisionDeadlineMs: Long = 15_000,
+    val gpsFreshMs: Long = 4_000,
+
+    // Heading axis learning.
+    val headingGravityTauS: Double = 20.0,
+
+    // Logging.
+    val logGateRejectsAboveG: Double = 3.5,
+)
+
+/** Alert defaults that are not part of detection. */
+object AlertDefaults {
+    const val COUNTDOWN_DEFAULT_S = 30
+    const val COUNTDOWN_MIN_S = 10
+    const val COUNTDOWN_MAX_S = 120
+    const val CALL_NUMBER = "112" // India's emergency number
+    const val STANDARD_GRAVITY = 9.80665
+
+    fun clampCountdown(seconds: Int): Int = seconds.coerceIn(COUNTDOWN_MIN_S, COUNTDOWN_MAX_S)
+}

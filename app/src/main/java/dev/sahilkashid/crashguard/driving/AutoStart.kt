@@ -20,7 +20,16 @@ import dev.sahilkashid.crashguard.alert.AlertController
 import dev.sahilkashid.crashguard.alert.AlertState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+
+/** Latest Activity Recognition verdict: is the phone in a vehicle? Feeds the detector's context gate. */
+object VehicleContext {
+    private val _inVehicle = MutableStateFlow(false)
+    val inVehicle: StateFlow<Boolean> = _inVehicle
+    fun set(value: Boolean) { _inVehicle.value = value }
+}
 
 /** Optional: start Driving mode on IN_VEHICLE enter, stop on exit. Needs Play services. */
 object AutoStart {
@@ -73,17 +82,22 @@ class TransitionReceiver : BroadcastReceiver() {
         if (!ActivityTransitionResult.hasResult(intent)) return
         val last = ActivityTransitionResult.extractResult(intent)?.transitionEvents
             ?.lastOrNull { it.activityType == DetectedActivity.IN_VEHICLE } ?: return
-        when (last.transitionType) {
-            ActivityTransition.ACTIVITY_TRANSITION_ENTER ->
-                if (!DrivingService.running.value) {
+        val entered = last.transitionType == ActivityTransition.ACTIVITY_TRANSITION_ENTER
+        VehicleContext.set(entered)
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.Main).launch {
+            try {
+                if (!CrashGuardApp.instance.settings.current().autoStart) return@launch
+                if (entered && !DrivingService.running.value) {
                     try { DrivingService.start(context, auto = true) } catch (_: Exception) {}
-                }
-            ActivityTransition.ACTIVITY_TRANSITION_EXIT ->
-                if (DrivingService.running.value && DrivingService.autoStarted.value &&
+                } else if (!entered && DrivingService.running.value && DrivingService.autoStarted.value &&
                     AlertController.state.value is AlertState.Idle
                 ) {
                     DrivingService.stop(context)
                 }
+            } finally {
+                pending.finish()
+            }
         }
     }
 }

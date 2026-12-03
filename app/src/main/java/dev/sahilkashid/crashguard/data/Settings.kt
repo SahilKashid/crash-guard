@@ -1,15 +1,20 @@
 package dev.sahilkashid.crashguard.data
 
-import dev.sahilkashid.crashguard.detection.CrashThresholds
+import dev.sahilkashid.crashguard.detection.AlertDefaults
+import dev.sahilkashid.crashguard.detection.Sensitivity
 
 data class EmergencyContact(val name: String, val number: String)
 
 /** One source of truth for defaults: fresh installs and Reset both use these. */
 data class Settings(
     val contacts: List<EmergencyContact> = emptyList(),
-    val callNumber: String = CrashThresholds.DEFAULT_CALL_NUMBER,
-    val countdownSeconds: Int = CrashThresholds.COUNTDOWN_DEFAULT_S,
-    val impactG: Double = CrashThresholds.IMPACT_G,
+    val callNumber: String = AlertDefaults.CALL_NUMBER,
+    val countdownSeconds: Int = AlertDefaults.COUNTDOWN_DEFAULT_S,
+    val sensitivity: Sensitivity = Sensitivity.NORMAL,
+    /** Rounds through the contact list in the call chain. */
+    val callRounds: Int = 3,
+    /** Finish the chain by calling [callNumber] (e.g. 112). */
+    val finalCall: Boolean = true,
     val soundDetection: Boolean = false,
     val autoStart: Boolean = false,
 )
@@ -35,6 +40,14 @@ object ContactsCodec {
         val key = normalize(contact.number)
         if (key.isEmpty() || contacts.any { normalize(it.number) == key }) return contacts
         return contacts + contact
+    }
+
+    /** Moves the contact at [from] to [to], clamped to the list. */
+    fun move(contacts: List<EmergencyContact>, from: Int, to: Int): List<EmergencyContact> {
+        if (from !in contacts.indices) return contacts
+        val target = to.coerceIn(0, contacts.size - 1)
+        if (target == from) return contacts
+        return contacts.toMutableList().apply { add(target, removeAt(from)) }
     }
 
     fun normalize(number: String): String = number.filter { it.isDigit() || it == '+' }

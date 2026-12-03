@@ -28,7 +28,7 @@ object EmergencyMessage {
             "Location$detail: ${mapsLink(fix)}"
         }
         return "${prefix}CRASH GUARD: possible car crash detected on my phone at $time. " +
-            "I did not respond to the alert. $where"
+            "I did not respond to the alert. $where Crash Guard is calling my contacts now, please pick up."
     }
 }
 

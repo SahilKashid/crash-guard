@@ -116,6 +116,31 @@ object Notifications {
             .build()
     }
 
+    fun chain(context: Context, title: String, text: String, running: Boolean): Notification {
+        val open = PendingIntent.getActivity(
+            context, 6, AlertActivity.intent(context),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val b = NotificationCompat.Builder(context, CHANNEL_RESULT)
+            .setSmallIcon(R.drawable.ic_stat_guard)
+            .setColor(ALERT_COLOR)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(open)
+            .setOnlyAlertOnce(true)
+            .setOngoing(running)
+            .setAutoCancel(!running)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        if (running) {
+            val stop = PendingIntent.getBroadcast(
+                context, 7, Intent(context, AlertActionReceiver::class.java).setAction(AlertActionReceiver.ACTION_STOP_CALLS),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            b.addAction(0, "Stop calls", stop)
+        }
+        return b.build()
+    }
+
     fun post(context: Context, id: Int, notification: Notification) {
         try {
             context.getSystemService(NotificationManager::class.java)?.notify(id, notification)

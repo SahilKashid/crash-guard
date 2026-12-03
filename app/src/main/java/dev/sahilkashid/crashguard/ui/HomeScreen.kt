@@ -52,6 +52,7 @@ fun HomeScreen(
     running: Boolean,
     auto: Boolean,
     speedKmh: Double,
+    signals: String,
     setupDone: Int,
     setupTotal: Int,
     contacts: Int,
@@ -60,6 +61,7 @@ fun HomeScreen(
     onLockTest: () -> Unit,
     onSetup: () -> Unit,
     onSettings: () -> Unit,
+    onEvents: () -> Unit,
 ) {
     AuroraBackground(speedMs = if (running) 7_000 else 16_000) {
         Column(
@@ -88,6 +90,9 @@ fun HomeScreen(
                 style = MaterialTheme.typography.titleMedium,
                 color = if (running) Palette.Mint else Palette.Muted,
             )
+            if (running && signals.isNotEmpty()) {
+                Text(signals, style = MaterialTheme.typography.labelSmall, color = Palette.Lavender)
+            }
             Text(
                 if (contacts == 0) "No emergency contacts yet" else "$contacts contact${if (contacts == 1) "" else "s"} on alert",
                 style = MaterialTheme.typography.bodyMedium,
@@ -99,7 +104,10 @@ fun HomeScreen(
                 Pill("LOCK TEST", Modifier.weight(1f), color = Palette.Lavender.copy(alpha = 0.2f), textColor = Palette.Lavender, onClick = onLockTest)
             }
             Spacer(Modifier.height(10.dp))
-            Pill("SETTINGS", Modifier.fillMaxWidth(), onClick = onSettings)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Pill("SETTINGS", Modifier.weight(1f), onClick = onSettings)
+                Pill("EVENTS", Modifier.weight(1f), onClick = onEvents)
+            }
         }
     }
 }

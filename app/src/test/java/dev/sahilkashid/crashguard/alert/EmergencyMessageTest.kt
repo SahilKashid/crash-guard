@@ -28,6 +28,11 @@ class EmergencyMessageTest {
     }
 
     @Test
+    fun tellsContactsToExpectACall() {
+        assertTrue(EmergencyMessage.build(null, noon, ist).contains("calling my contacts now"))
+    }
+
+    @Test
     fun handlesNoLocation() {
         val msg = EmergencyMessage.build(null, noon, ist)
         assertTrue(msg.contains("Location unavailable."))
