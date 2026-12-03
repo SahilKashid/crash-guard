@@ -30,6 +30,8 @@ class SettingsRepository(context: Context) {
             autoStart = p[AUTO_START] ?: d.autoStart,
             callRounds = (p[ROUNDS] ?: d.callRounds).coerceIn(1, 5),
             finalCall = p[FINAL_CALL] ?: d.finalCall,
+            carBtAddress = p[CAR_BT_ADDRESS] ?: d.carBtAddress,
+            carBtName = p[CAR_BT_NAME] ?: d.carBtName,
         )
     }
 
@@ -55,6 +57,7 @@ class SettingsRepository(context: Context) {
     suspend fun setSensitivity(value: Sensitivity) = store.edit { it[SENSITIVITY] = value.name }
     suspend fun setSound(value: Boolean) = store.edit { it[SOUND] = value }
     suspend fun setAutoStart(value: Boolean) = store.edit { it[AUTO_START] = value }
+    suspend fun setCarBluetooth(name: String, address: String) = store.edit { it[CAR_BT_NAME] = name; it[CAR_BT_ADDRESS] = address }
 
     /** Restores detection and alert defaults. Contacts stay. */
     suspend fun resetTuning() = store.edit {
@@ -70,5 +73,7 @@ class SettingsRepository(context: Context) {
         val AUTO_START = booleanPreferencesKey("auto_start")
         val ROUNDS = intPreferencesKey("call_rounds")
         val FINAL_CALL = booleanPreferencesKey("final_call")
+        val CAR_BT_ADDRESS = stringPreferencesKey("car_bt_address")
+        val CAR_BT_NAME = stringPreferencesKey("car_bt_name")
     }
 }

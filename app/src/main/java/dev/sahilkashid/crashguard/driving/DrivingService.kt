@@ -3,13 +3,16 @@ package dev.sahilkashid.crashguard.driving
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Service
+import android.app.UiModeManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
+import android.hardware.SensorEventListener2
 import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
@@ -37,6 +40,17 @@ import dev.sahilkashid.crashguard.data.EventRecord
 import dev.sahilkashid.crashguard.detection.CandidateResult
 import dev.sahilkashid.crashguard.detection.CrashDetector
 import dev.sahilkashid.crashguard.detection.DetectionConfig
+import dev.sahilkashid.crashguard.power.BurstController
+import dev.sahilkashid.crashguard.power.LocationPlan
+import dev.sahilkashid.crashguard.power.LocationTier
+import dev.sahilkashid.crashguard.power.PowerConfig
+import dev.sahilkashid.crashguard.power.PowerMode
+import dev.sahilkashid.crashguard.power.PowerStatus
+import dev.sahilkashid.crashguard.power.SensorCaps
+import dev.sahilkashid.crashguard.power.SensorPlanner
+import dev.sahilkashid.crashguard.power.SensorRate
+import dev.sahilkashid.crashguard.trip.TripCoordinator
+import dev.sahilkashid.crashguard.trip.TripEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,22 +62,51 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * Driving mode. A foreground service that streams the accelerometer, gyroscope and
- * barometer at the fastest rate the phone allows, location (fused when Play
- * services are present, else raw GPS), optional mic features, and in-vehicle
- * context into [CrashDetector] on one background thread.
+ * Driving mode, tuned for battery. A foreground service that:
+ * - registers wake-up accelerometer, gyro and barometer at watch rates with a 2 s max report
+ *   latency, so the sensor hub buffers samples and the CPU sleeps between batches (no permanent
+ *   wake lock unless the phone lacks a wake-up accelerometer or a FIFO);
+ * - bursts to the fastest rate, unbatched, under a short wake lock once a jolt opens a candidate,
+ *   after flushing the FIFO so the pre-trigger history is complete;
+ * - asks for location on an adaptive schedule ([LocationPlan]) and also listens passively;
+ * - feeds speed and busy state to auto trip detection, which may end the trip.
  */
-class DrivingService : Service(), SensorEventListener, LocationListener {
+class DrivingService : Service(), LocationListener {
     private lateinit var thread: HandlerThread
     private lateinit var handler: Handler
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val logWriter = Executors.newSingleThreadExecutor()
+    private val io = Executors.newSingleThreadExecutor()
     private val detector = CrashDetector()
-    private var wakeLock: PowerManager.WakeLock? = null
+    private lateinit var sm: SensorManager
+    private lateinit var pm: PowerManager
+
+    private var cpuLock: PowerManager.WakeLock? = null
+    private var burstLock: PowerManager.WakeLock? = null
+    private var burstLockAtMs = 0L
+    private val burst = BurstController()
+    private var burstRegistered = false
+    private var alertActive = false
+
+    private data class Picked(val sensor: Sensor, val rate: SensorRate)
+    private var accel: Picked? = null
+    private var gyro: Picked? = null
+    private var baro: Picked? = null
+    private var mode: PowerMode = PowerMode.STREAMING
+    private val lastTs = LongArray(3) { Long.MIN_VALUE }
+
     private var sound: SoundMonitor? = null
     private var micInForeground = false
     private var started = false
     private var fusedCallback: LocationCallback? = null
+    private var gpsListening = false
+    private var tier: LocationTier? = null
+    private val recentKmh = ArrayDeque<Double>()
+    private var lastFixNs = -1L
+    private var imuMoving = true
+    private var lastMotionCheckNs = 0L
+    private var lastTripSpeedMs = 0L
+    private var lastTripMoving: Boolean? = null
+    private var carModeReceiver: BroadcastReceiver? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -71,10 +114,14 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
         super.onCreate()
         thread = HandlerThread("CrashGuard-detector").apply { start() }
         handler = Handler(thread.looper)
+        sm = getSystemService(SensorManager::class.java)
+        pm = getSystemService(PowerManager::class.java)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            // "Stop" in the notification: a manual stop, which snoozes auto-start for this trip.
+            bg { TripCoordinator.send(this, TripEvent.ManualStop(System.currentTimeMillis())) }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -89,7 +136,7 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
             _autoStarted.value = auto
             begin()
         } else if (!auto) {
-            _autoStarted.value = false // a manual start keeps it on after the drive ends
+            _autoStarted.value = false
         }
         return START_STICKY
     }
@@ -119,50 +166,207 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
         }
     }
 
-    @SuppressLint("MissingPermission", "WakelockTimeout")
+    @SuppressLint("WakelockTimeout")
     private fun begin() {
-        // Sensors pause when the CPU sleeps; hold it awake while driving.
-        wakeLock = getSystemService(PowerManager::class.java)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CrashGuard:driving")
-            .apply { setReferenceCounted(false); acquire() }
-
-        val sm = getSystemService(SensorManager::class.java)
-        val found = mutableListOf<String>()
-        for (type in intArrayOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_PRESSURE)) {
-            val sensor = sm.getDefaultSensor(type) ?: continue
-            if (sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, handler)) found += sensor.stringType
+        planSensors()
+        if (mode.holdsCpu) {
+            // Compatibility: without a wake-up accelerometer (or a FIFO), sensors stop while the CPU sleeps.
+            cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CrashGuard:compat").apply { setReferenceCounted(false); acquire() }
         }
-        _sensors.value = found
-
-        startLocation()
-        AutoStart.register(this) // in-vehicle context for the detector, when allowed
-        handler.post(ticker)
+        registerWatch()
+        startPassive()
+        AutoStart.register(this) // Activity Recognition context for the detector's gate, when allowed
+        handler.post { evaluateLocation() }
+        registerCarMode()
 
         scope.launch {
             CrashGuardApp.instance.settings.settings.collect { s ->
                 handler.post { detector.updateConfig(DetectionConfig(sensitivity = s.sensitivity)) }
                 if (s.soundDetection && micInForeground) startSound() else stopSound()
+                publishStatus()
             }
         }
-        scope.launch {
-            VehicleContext.inVehicle.collect { v -> handler.post { detector.onVehicle(v) } }
-        }
+        scope.launch { VehicleContext.inVehicle.collect { v -> handler.post { detector.onVehicle(v) } } }
+        scope.launch { VehicleContext.stillSinceMs.collect { handler.post { evaluateLocation() } } }
         scope.launch {
             var wasActive = false
             AlertController.state.collect { st ->
                 val active = st !is AlertState.Idle
-                if (wasActive && !active) handler.post { detector.reset() }
-                wasActive = active
+                handler.post {
+                    alertActive = active
+                    if (wasActive && !active) detector.reset()
+                    wasActive = active
+                    updateBurst()
+                }
+                if (!active) bg { TripCoordinator.send(this@DrivingService, TripEvent.Tick(System.currentTimeMillis())) }
             }
         }
     }
 
+    // ---- Sensors ----
+
+    private fun caps(s: Sensor) = SensorCaps(s.fifoReservedEventCount, s.fifoMaxEventCount, s.minDelay, s.isWakeUpSensor)
+
+    /** Prefer wake-up variants: their batches wake the CPU when due, so it can sleep in between. */
+    private fun pick(type: Int, desiredHz: Int, minHz: Int): Picked? {
+        val s = sm.getDefaultSensor(type, true) ?: sm.getDefaultSensor(type) ?: return null
+        return Picked(s, SensorPlanner.watch(caps(s), desiredHz, minHz))
+    }
+
+    private fun planSensors() {
+        accel = pick(Sensor.TYPE_ACCELEROMETER, PowerConfig.ACCEL_WATCH_HZ, PowerConfig.ACCEL_MIN_HZ)
+        gyro = pick(Sensor.TYPE_GYROSCOPE, PowerConfig.GYRO_WATCH_HZ, PowerConfig.GYRO_MIN_HZ)
+        baro = pick(Sensor.TYPE_PRESSURE, PowerConfig.BARO_WATCH_HZ, PowerConfig.BARO_MIN_HZ)
+        mode = accel?.let { SensorPlanner.mode(it.rate, it.sensor.isWakeUpSensor) } ?: PowerMode.STREAMING
+        _sensors.value = listOfNotNull(accel, gyro, baro).map { it.sensor.stringType }
+    }
+
+    private fun registerWatch() {
+        for (p in listOfNotNull(accel, gyro, baro)) {
+            sm.registerListener(watchListener, p.sensor, p.rate.periodUs, p.rate.latencyUs, handler)
+        }
+        publishStatus()
+    }
+
+    private fun startBurst() {
+        if (burstRegistered) return
+        burstRegistered = true
+        // Deliver what the FIFO holds first, then run at full rate with no batching.
+        val a = accel
+        if (a == null || !sm.flush(watchListener)) registerBurstListeners()
+        publishStatus()
+    }
+
+    private fun registerBurstListeners() {
+        if (!burstRegistered) return
+        for (p in listOfNotNull(accel, gyro, baro)) {
+            sm.registerListener(burstListener, p.sensor, SensorManager.SENSOR_DELAY_FASTEST, 0, handler)
+        }
+    }
+
+    private fun stopBurst() {
+        if (!burstRegistered) return
+        burstRegistered = false
+        sm.unregisterListener(burstListener)
+        publishStatus()
+    }
+
+    private abstract inner class Listener : SensorEventListener2 {
+        override fun onSensorChanged(event: SensorEvent) = onSensor(event)
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+
+    private val watchListener = object : Listener() {
+        override fun onFlushCompleted(sensor: Sensor) {
+            if (sensor == accel?.sensor) registerBurstListeners()
+        }
+    }
+
+    private val burstListener = object : Listener() {
+        override fun onFlushCompleted(sensor: Sensor) = Unit
+    }
+
+    private fun onSensor(event: SensorEvent) {
+        val kind = when (event.sensor.type) {
+            Sensor.TYPE_ACCELEROMETER -> 0
+            Sensor.TYPE_GYROSCOPE -> 1
+            Sensor.TYPE_PRESSURE -> 2
+            else -> return
+        }
+        // Both listeners may see the same samples during a burst; keep each sensor's timeline strictly increasing.
+        if (event.timestamp <= lastTs[kind]) return
+        lastTs[kind] = event.timestamp
+        val v = event.values
+        val r = when (kind) {
+            0 -> detector.onAccel(event.timestamp, v[0], v[1], v[2])
+            1 -> detector.onGyro(event.timestamp, v[0], v[1], v[2])
+            else -> detector.onPressure(event.timestamp, v[0].toDouble())
+        }
+        handle(r)
+        if (kind == 0) {
+            updateBurst()
+            if (event.timestamp - lastMotionCheckNs >= 2_000_000_000L) {
+                lastMotionCheckNs = event.timestamp
+                val moving = (detector.recentMotionStdG() ?: 1.0) > PowerConfig.IMU_MOVING_STD_G
+                if (moving != imuMoving) { imuMoving = moving; evaluateLocation() }
+            }
+        }
+    }
+
+    private fun updateBurst() {
+        val busy = detector.busy || alertActive
+        if (_detectorBusy.value != detector.busy) {
+            _detectorBusy.value = detector.busy
+            if (!detector.busy) bg { TripCoordinator.send(this, TripEvent.Tick(System.currentTimeMillis())) }
+        }
+        val now = SystemClock.elapsedRealtime()
+        when (burst.update(now, busy)) {
+            BurstController.Change.ENTER -> {
+                holdCpu(now)
+                startBurst()
+                handler.removeCallbacks(ticker)
+                handler.post(ticker)
+                evaluateLocation()
+            }
+            BurstController.Change.EXIT -> {
+                stopBurst()
+                handler.removeCallbacks(ticker)
+                burstLock?.let { if (it.isHeld) it.release() }
+                evaluateLocation()
+            }
+            null -> if (burst.burst && busy && now - burstLockAtMs > PowerConfig.CANDIDATE_WAKE_MS / 2) holdCpu(now)
+        }
+    }
+
+    /** Short, self-expiring wake lock while a candidate is judged. The alert holds its own. */
+    private fun holdCpu(now: Long) {
+        val lock = burstLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CrashGuard:candidate")
+            .apply { setReferenceCounted(false) }.also { burstLock = it }
+        lock.acquire(PowerConfig.CANDIDATE_WAKE_MS)
+        burstLockAtMs = now
+    }
+
+    /** Runs only during a burst, so the decision timing works even if sensors go quiet. */
+    private val ticker = object : Runnable {
+        override fun run() {
+            handle(detector.onTick(SystemClock.elapsedRealtimeNanos()))
+            updateBurst()
+            if (burst.burst) handler.postDelayed(this, 500L)
+        }
+    }
+
+    // ---- Location ----
+
     @SuppressLint("MissingPermission")
-    private fun startLocation() {
+    private fun startPassive() {
+        try {
+            getSystemService(LocationManager::class.java)
+                .requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, 1_000L, 0f, passiveListener, thread.looper)
+        } catch (_: Exception) {}
+    }
+
+    private val passiveListener = LocationListener { onLocationChanged(it) }
+
+    /** Re-plans the location request. Called on each fix and when burst, stillness or motion change. */
+    private fun evaluateLocation() {
+        val stillSince = VehicleContext.stillSinceMs.value
+        val stillFor = if (stillSince > 0) System.currentTimeMillis() - stillSince else 0L
+        val next = LocationPlan.tier(recentKmh.toList(), burst.burst, stillFor, imuMoving)
+        if (next == tier) return
+        tier = next
+        requestLocation(next)
+        publishStatus()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestLocation(t: LocationTier) {
+        removeActiveLocation()
+        if (t == LocationTier.PAUSED) return
         if (AutoStart.playServicesAvailable(this)) {
             try {
-                val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
-                    .setMinUpdateIntervalMillis(500L)
+                val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, t.intervalMs)
+                    .setMinUpdateIntervalMillis(1_000L)
+                    .setWaitForAccurateLocation(false)
                     .build()
                 val cb = object : LocationCallback() {
                     override fun onLocationResult(result: LocationResult) { result.locations.forEach(::onLocationChanged) }
@@ -174,48 +378,71 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
         }
         try {
             getSystemService(LocationManager::class.java)
-                .requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this, thread.looper)
+                .requestLocationUpdates(LocationManager.GPS_PROVIDER, t.intervalMs, 0f, this, thread.looper)
+            gpsListening = true
         } catch (_: Exception) {
             toast("GPS unavailable")
         }
     }
 
-    private val ticker = object : Runnable {
-        override fun run() {
-            handle(detector.onTick(SystemClock.elapsedRealtimeNanos()))
-            handler.postDelayed(this, 500L)
-        }
+    private fun removeActiveLocation() {
+        fusedCallback?.let { cb -> try { LocationServices.getFusedLocationProviderClient(this).removeLocationUpdates(cb) } catch (_: Throwable) {} }
+        fusedCallback = null
+        if (gpsListening) try { getSystemService(LocationManager::class.java).removeUpdates(this) } catch (_: Exception) {}
+        gpsListening = false
     }
-
-    override fun onSensorChanged(event: SensorEvent) {
-        // Sensor timestamps share the elapsed-realtime base.
-        val v = event.values
-        val r = when (event.sensor.type) {
-            Sensor.TYPE_ACCELEROMETER -> detector.onAccel(event.timestamp, v[0], v[1], v[2])
-            Sensor.TYPE_GYROSCOPE -> detector.onGyro(event.timestamp, v[0], v[1], v[2])
-            Sensor.TYPE_PRESSURE -> detector.onPressure(event.timestamp, v[0].toDouble())
-            else -> null
-        }
-        handle(r)
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     override fun onLocationChanged(location: Location) {
+        // Fused and passive can deliver the same fix twice.
+        if (location.elapsedRealtimeNanos <= lastFixNs) return
+        lastFixNs = location.elapsedRealtimeNanos
         LocationCache.update(location)
         if (!location.hasSpeed()) return
         val kmh = location.speed * 3.6
         _speedKmh.value = kmh
+        recentKmh.addLast(kmh)
+        while (recentKmh.size > 2) recentKmh.removeFirst()
         handle(detector.onLocation(location.elapsedRealtimeNanos, kmh, if (location.hasBearing()) location.bearing.toDouble() else null))
+        evaluateLocation()
+        reportSpeedToTrip(kmh)
+    }
+
+    /** At most every 5 s, or at once when moving/stopped flips. */
+    private fun reportSpeedToTrip(kmh: Double) {
+        val now = System.currentTimeMillis()
+        val moving = kmh >= 3.0
+        if (now - lastTripSpeedMs < 5_000 && moving == lastTripMoving) return
+        lastTripSpeedMs = now
+        lastTripMoving = moving
+        bg { TripCoordinator.send(this, TripEvent.Speed(now, kmh)) }
     }
 
     override fun onProviderDisabled(provider: String) = Unit
     override fun onProviderEnabled(provider: String) = Unit
 
+    // ---- Car mode while running (no reliable manifest broadcast) ----
+
+    private fun registerCarMode() {
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val on = intent.action == UiModeManager.ACTION_ENTER_CAR_MODE
+                bg { TripCoordinator.send(context, TripEvent.CarMode(System.currentTimeMillis(), on)) }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(UiModeManager.ACTION_ENTER_CAR_MODE)
+            addAction(UiModeManager.ACTION_EXIT_CAR_MODE)
+        }
+        ContextCompat.registerReceiver(this, r, filter, ContextCompat.RECEIVER_EXPORTED)
+        carModeReceiver = r
+    }
+
+    // ---- Results ----
+
     private fun handle(result: CandidateResult?) {
         result ?: return
         val record = EventRecord.from(result, System.currentTimeMillis())
-        logWriter.execute { CrashGuardApp.instance.events.append(record) }
+        bg { CrashGuardApp.instance.events.append(record) }
         if (!result.fired) return
         val f = result.features
         val reason = String.format(
@@ -237,24 +464,48 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
         sound = null
     }
 
+    private fun publishStatus() {
+        _power.value = PowerStatus(
+            mode = mode,
+            accelHz = accel?.rate?.hz ?: 0,
+            gyroHz = gyro?.rate?.hz ?: 0,
+            baroHz = baro?.rate?.hz ?: 0,
+            batchMs = accel?.rate?.latencyMs ?: 0,
+            burst = burstRegistered,
+            location = tier,
+            mic = sound != null,
+        )
+    }
+
     override fun onDestroy() {
         scope.cancel()
         stopSound()
-        try { getSystemService(SensorManager::class.java).unregisterListener(this) } catch (_: Exception) {}
-        try { getSystemService(LocationManager::class.java).removeUpdates(this) } catch (_: Exception) {}
-        fusedCallback?.let { cb -> try { LocationServices.getFusedLocationProviderClient(this).removeLocationUpdates(cb) } catch (_: Throwable) {} }
+        try { sm.unregisterListener(watchListener) } catch (_: Exception) {}
+        try { sm.unregisterListener(burstListener) } catch (_: Exception) {}
+        removeActiveLocation()
+        try { getSystemService(LocationManager::class.java).removeUpdates(passiveListener) } catch (_: Exception) {}
+        carModeReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
         handler.removeCallbacksAndMessages(null)
         thread.quitSafely()
-        logWriter.shutdown()
-        wakeLock?.let { if (it.isHeld) it.release() }
+        cpuLock?.let { if (it.isHeld) it.release() }
+        burstLock?.let { if (it.isHeld) it.release() }
         val app = applicationContext
-        CoroutineScope(Dispatchers.Default).launch {
-            if (!CrashGuardApp.instance.settings.current().autoStart) AutoStart.unregister(app)
+        bg {
+            TripCoordinator.send(app, TripEvent.ServiceStopped(System.currentTimeMillis()))
+            if (!TripCoordinator.current(app).autoTrip) AutoStart.unregister(app)
         }
+        io.shutdown()
         _running.value = false
         _autoStarted.value = false
         _speedKmh.value = 0.0
+        _detectorBusy.value = false
+        _power.value = PowerStatus()
         super.onDestroy()
+    }
+
+    /** Background work (event log, trip events), dropped quietly once the service is gone. */
+    private fun bg(work: () -> Unit) {
+        try { io.execute(work) } catch (_: java.util.concurrent.RejectedExecutionException) {}
     }
 
     private fun has(p: String) = ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
@@ -275,6 +526,10 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
         val speedKmh: StateFlow<Double> = _speedKmh
         private val _sensors = MutableStateFlow<List<String>>(emptyList())
         val sensors: StateFlow<List<String>> = _sensors
+        private val _detectorBusy = MutableStateFlow(false)
+        val detectorBusy: StateFlow<Boolean> = _detectorBusy
+        private val _power = MutableStateFlow(PowerStatus())
+        val power: StateFlow<PowerStatus> = _power
 
         fun start(context: Context, auto: Boolean) {
             ContextCompat.startForegroundService(
@@ -285,6 +540,17 @@ class DrivingService : Service(), SensorEventListener, LocationListener {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, DrivingService::class.java))
+        }
+
+        /** The Home toggle: tells trip detection, then starts or stops. */
+        fun startByUser(context: Context) {
+            TripCoordinator.send(context, TripEvent.ManualStart(System.currentTimeMillis()))
+            start(context, auto = false)
+        }
+
+        fun stopByUser(context: Context) {
+            TripCoordinator.send(context, TripEvent.ManualStop(System.currentTimeMillis()))
+            stop(context)
         }
     }
 }

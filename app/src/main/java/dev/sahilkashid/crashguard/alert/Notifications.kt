@@ -19,6 +19,7 @@ object Notifications {
     const val ID_DRIVING = 2001
     const val ID_ALERT = 2002
     const val ID_RESULT = 2003
+    const val ID_TRIP_END = 2005
 
     private const val ALERT_COLOR = 0xFFFF5D7A.toInt()
     private const val DRIVE_COLOR = 0xFF9CF6D6.toInt()
@@ -61,12 +62,29 @@ object Notifications {
             .setSmallIcon(R.drawable.ic_stat_guard)
             .setColor(DRIVE_COLOR)
             .setContentTitle("Driving mode on")
-            .setContentText(if (auto) "Started automatically · watching for crashes" else "Watching for crashes")
+            .setContentText(if (auto) "Auto trip · stops when you arrive" else "Watching for crashes")
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(open)
             .addAction(0, "Stop", stop)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    /** Brief note after auto trip detection turns Driving mode off. */
+    fun tripEnded(context: Context, reason: String): Notification {
+        val open = PendingIntent.getActivity(
+            context, 8, Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(context, CHANNEL_DRIVING)
+            .setSmallIcon(R.drawable.ic_stat_guard)
+            .setColor(DRIVE_COLOR)
+            .setContentTitle("Trip ended. Driving mode off")
+            .setContentText(reason)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setTimeoutAfter(10 * 60_000L)
             .build()
     }
 

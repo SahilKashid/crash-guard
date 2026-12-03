@@ -46,7 +46,10 @@ object Checks {
         add(Check("restricted", "Restricted settings", "If SMS or Call log is greyed out: App info › ⋮ › Allow restricted settings", null, false, CheckKind.RESTRICTED))
         add(Check("overlay", "Appear on top", "Optional · alert opens even while you use another app", Settings.canDrawOverlays(context), false, CheckKind.OVERLAY))
         add(Check("mic", "Microphone", "Optional · loud-bang cue", granted(context, Manifest.permission.RECORD_AUDIO), false, CheckKind.RUNTIME, listOf(Manifest.permission.RECORD_AUDIO)))
-        add(Check("activity", "Physical activity", "Optional · auto-start in a car", granted(context, Manifest.permission.ACTIVITY_RECOGNITION), false, CheckKind.RUNTIME, listOf(Manifest.permission.ACTIVITY_RECOGNITION)))
+        add(Check("activity", "Physical activity", "Optional · auto trip detection", granted(context, Manifest.permission.ACTIVITY_RECOGNITION), false, CheckKind.RUNTIME, listOf(Manifest.permission.ACTIVITY_RECOGNITION)))
+        if (Build.VERSION.SDK_INT >= 31 && settings.carBtAddress.isNotBlank()) {
+            add(Check("bt", "Nearby devices", "Optional · your car's Bluetooth starts trips", granted(context, Manifest.permission.BLUETOOTH_CONNECT), false, CheckKind.RUNTIME, listOf(Manifest.permission.BLUETOOTH_CONNECT)))
+        }
     }
 
     fun ignoringBattery(context: Context): Boolean =

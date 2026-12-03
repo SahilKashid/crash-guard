@@ -37,6 +37,8 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
     private val sound = ArrayDeque<SoundFrame>()
     private val speeds = ArrayDeque<SpeedFix>()
     private val heading = HeadingAxis()
+    /** Pairs of fixes waiting for accelerometer data to cover them (sensors arrive batched). */
+    private val pendingLearn = ArrayDeque<Pair<SpeedFix, SpeedFix>>()
 
     private var gravityLp: V3? = null
     /** Much slower gravity estimate, so a sustained speed-up or braking isn't absorbed into it. */
@@ -83,6 +85,7 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
         gravitySlow = if (gs == null) raw else gs + (raw - gs) * (dt / (config.headingGravityTauS + dt))
         val lin = (raw - (g ?: raw)).norm / G
         if (lin >= config.triggerG) trigger(tNs, "impact", lin)
+        drainLearning(tNs)
         return advance(tNs)
     }
 
@@ -111,23 +114,51 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
 
     fun onLocation(tNs: Long, kmh: Double, bearingDeg: Double?): CandidateResult? {
         val prev = speeds.lastOrNull()
-        speeds.addLast(SpeedFix(tNs, kmh, bearingDeg))
+        if (prev != null && tNs <= prev.tNs) return null // duplicate (fused + passive) or out of order
+        val fix = SpeedFix(tNs, kmh, bearingDeg)
+        speeds.addLast(fix)
         while (speeds.isNotEmpty() && tNs - speeds.first().tNs > 90 * S) speeds.removeFirst()
         // Learn only in normal driving; an impact would teach it the wrong way round.
-        if (prev != null && candidate == null && fired == null && tNs - prev.tNs in 1..(2 * S)) learnHeading(prev, tNs, kmh)
-        candidate?.let { c ->
-            if (tNs > c.t0) {
-                if (kmh <= config.stoppedKmh) {
-                    if (c.stoppedAtNs == null) c.stoppedAtNs = tNs
-                } else {
-                    c.stoppedAtNs = null
-                }
-            }
+        if (prev != null && candidate == null && fired == null && tNs - prev.tNs in 1..(config.headingLearnMaxGapMs * MS)) {
+            pendingLearn.addLast(prev to fix)
+            drainLearning(lastAccelNs)
         }
+        candidate?.let { updateStopped(it, fix) }
         return advance(tNs)
     }
 
+    private fun updateStopped(c: Candidate, fix: SpeedFix) {
+        if (fix.tNs <= c.t0) return
+        if (fix.kmh <= config.stoppedKmh) {
+            if (c.stoppedAtNs == null) c.stoppedAtNs = fix.tNs
+        } else {
+            c.stoppedAtNs = null
+        }
+    }
+
+    /** Learns from fix pairs once accelerometer samples cover them. */
+    private fun drainLearning(accelNowNs: Long) {
+        while (pendingLearn.isNotEmpty() && pendingLearn.first().second.tNs <= accelNowNs) {
+            val (a, b) = pendingLearn.removeFirst()
+            if (candidate == null && fired == null) learnHeading(a, b.tNs, b.kmh)
+        }
+        while (pendingLearn.size > 32) pendingLearn.removeFirst()
+    }
+
+    /**
+     * The clock the windows are judged on. With batched sensors, location and ticks run ahead
+     * of the accelerometer; features must wait until the accelerometer has caught up.
+     */
+    private fun dataNow(tNs: Long): Long =
+        if (lastAccelNs >= 0 && tNs - lastAccelNs < config.accelStaleMs * MS) minOf(tNs, lastAccelNs) else tNs
+
     fun onTick(tNs: Long): CandidateResult? = advance(tNs)
+
+    /** Std-dev of |a| in g over the newest [ms] of accelerometer data, for the power plan's motion check. */
+    fun recentMotionStdG(ms: Long = 2_000): Double? {
+        val end = lastAccelNs.takeIf { it >= 0 } ?: return null
+        return FeatureExtractor.magnitudeStdG(accel, end - ms * MS, end)
+    }
 
     private fun learnHeading(prev: SpeedFix, tNs: Long, kmh: Double) {
         val g = gravitySlow ?: return
@@ -149,12 +180,16 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
         }
         val gate = gate(tNs)
         if (!gate && !(kind == "impact" && linG >= config.logGateRejectsAboveG)) return
-        candidate = Candidate(tNs, kind, gate, inVehicle)
+        val c2 = Candidate(tNs, kind, gate, inVehicle)
+        candidate = c2
+        // Fixes newer than the trigger may already be here when sensor data comes batched.
+        speeds.forEach { updateStopped(c2, it) }
         if (kind == "rotation") rotationAccumDeg = 0.0
     }
 
-    private fun advance(tNs: Long): CandidateResult? {
+    private fun advance(wallNs: Long): CandidateResult? {
         val c = candidate ?: return null
+        val tNs = dataNow(wallNs)
         if (c.impact == null) {
             if (tNs < c.t0 + config.featuresReadyMs * MS) return null
             c.impact = FeatureExtractor.impact(c.t0, accel, gyro, pressure, sound.toList(), config)

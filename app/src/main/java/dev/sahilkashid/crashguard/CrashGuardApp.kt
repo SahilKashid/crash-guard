@@ -4,6 +4,13 @@ import android.app.Application
 import dev.sahilkashid.crashguard.alert.Notifications
 import dev.sahilkashid.crashguard.data.EventLog
 import dev.sahilkashid.crashguard.data.SettingsRepository
+import dev.sahilkashid.crashguard.trip.TripCoordinator
+import dev.sahilkashid.crashguard.trip.TripEvent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import java.io.File
 
 class CrashGuardApp : Application() {
@@ -19,6 +26,13 @@ class CrashGuardApp : Application() {
         settings = SettingsRepository(this)
         events = EventLog(File(filesDir, "events.jsonl"))
         Notifications.ensureChannels(this)
+        // Keep trip detection's copy of the setting in step with Settings (e.g. after Reset or a restore).
+        val app = this
+        CoroutineScope(Dispatchers.Default).launch {
+            settings.settings.map { it.autoStart }.distinctUntilChanged().collect { on ->
+                if (TripCoordinator.current(app).autoTrip != on) TripCoordinator.send(app, TripEvent.AutoTrip(System.currentTimeMillis(), on))
+            }
+        }
     }
 
     companion object {

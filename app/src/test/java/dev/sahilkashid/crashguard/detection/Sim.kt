@@ -1,5 +1,7 @@
 package dev.sahilkashid.crashguard.detection
 
+import dev.sahilkashid.crashguard.power.LocationPlan
+import dev.sahilkashid.crashguard.power.PowerConfig
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -7,7 +9,42 @@ import kotlin.math.sin
 const val GRAV = 9.80665
 
 /**
- * Synthetic sensor traces at 400 Hz. The phone sits in a mount with gravity on +z
+ * How the phone delivers data. [FULL] is the v0.2 way: everything at 400 Hz, at once, GPS every second.
+ * [WATCH] is the battery plan: accelerometer and gyro decimated to the watch rates, IMU data delivered
+ * in 2 s batches (so GPS and ticks run ahead of it), adaptive GPS intervals, ticks only while a
+ * candidate is open, and full rate only after the service has seen the jolt.
+ */
+data class SimProfile(
+    val name: String,
+    val accelEvery: Int,
+    val gyroEvery: Int,
+    val batchMs: Long,
+    val adaptiveGps: Boolean,
+    val ticksOnlyWhenBusy: Boolean,
+    /** Time from the candidate opening until full rate is running (flush + re-register). */
+    val burstDelayMs: Long,
+    /** Extra time until Fused Location switches to 1 s fixes. */
+    val gpsBurstDelayMs: Long,
+) {
+    companion object {
+        val FULL = SimProfile("full", 1, 1, 0, adaptiveGps = false, ticksOnlyWhenBusy = false, burstDelayMs = 0, gpsBurstDelayMs = 0)
+        val WATCH = SimProfile(
+            "watch",
+            accelEvery = 400 / PowerConfig.ACCEL_WATCH_HZ,
+            gyroEvery = 400 / PowerConfig.GYRO_WATCH_HZ,
+            batchMs = PowerConfig.TARGET_LATENCY_MS.toLong(),
+            adaptiveGps = true,
+            ticksOnlyWhenBusy = true,
+            burstDelayMs = 500,
+            gpsBurstDelayMs = 2_500,
+        )
+        /** FIFO-limited phone: the planner's floors (100 Hz accel, 50 Hz gyro). */
+        val WATCH_FLOOR = WATCH.copy(name = "watch-floor", accelEvery = 400 / PowerConfig.ACCEL_MIN_HZ, gyroEvery = 400 / PowerConfig.GYRO_MIN_HZ)
+    }
+}
+
+/**
+ * Synthetic sensor traces generated at 400 Hz. The phone sits in a mount with gravity on +z
  * and the car's nose along phone +y, unless a test rotates it.
  */
 class Sim(
@@ -16,6 +53,7 @@ class Sim(
     var mic: Boolean = false,
     var barometer: Boolean = true,
     var gyroscope: Boolean = true,
+    val profile: SimProfile = SimProfile.FULL,
 ) {
     var tNs = 1_000_000_000L
     var speedKmh = 0.0
@@ -29,29 +67,80 @@ class Sim(
     private var nextSound = tNs
     private var nextTick = tNs
     private var pendingSound: SoundFrame? = null
+    private var n = 0L
+    private val queue = ArrayList<() -> CandidateResult?>()
+    private var queueStartNs = -1L
+    private var burstSinceNs = -1L
+    private var calmSinceNs = -1L
+    private val fixKmh = ArrayList<Double>()
 
     private val dtNs get() = 1_000_000_000L / hz
 
     val fired get() = results.filter { it.fired }
     val last get() = results.lastOrNull()
 
+    private val fullRate: Boolean
+        get() = (profile.accelEvery == 1 && profile.gyroEvery == 1 && profile.batchMs == 0L) ||
+            (burstSinceNs >= 0 && tNs - burstSinceNs >= profile.burstDelayMs * 1_000_000)
+    private val gpsBurst: Boolean
+        get() = burstSinceNs >= 0 && tNs - burstSinceNs >= (profile.burstDelayMs + profile.gpsBurstDelayMs) * 1_000_000
+
     /** Advances one sample with [linear] m/s² on top of gravity and [rate] rad/s on the gyro. */
     fun step(linear: V3 = V3.ZERO, rate: V3 = V3.ZERO, rawOverride: V3? = null) {
         tNs += dtNs
+        n++
+        val t = tNs
         val vib = if (speedKmh > 1) 1.0 else 0.08
-        val noise = V3(0.4 * vib * sin(tNs / 1e9 * 2 * PI * 11), 0.3 * vib * sin(tNs / 1e9 * 2 * PI * 7), vib * sin(tNs / 1e9 * 2 * PI * 13))
+        val noise = V3(0.4 * vib * sin(t / 1e9 * 2 * PI * 11), 0.3 * vib * sin(t / 1e9 * 2 * PI * 7), vib * sin(t / 1e9 * 2 * PI * 13))
         val a = rawOverride ?: (gravity + linear + noise)
-        collect(detector.onAccel(tNs, a.x.toFloat(), a.y.toFloat(), a.z.toFloat()))
-        if (gyroscope) collect(detector.onGyro(tNs, rate.x.toFloat(), rate.y.toFloat(), rate.z.toFloat()))
-        if (barometer && tNs >= nextBaro) { collect(detector.onPressure(tNs, pressureHpa)); nextBaro += 40_000_000L }
-        if (mic && tNs >= nextSound) {
-            collect(detector.onSound(pendingSound?.copy(tNs = tNs) ?: SoundFrame(tNs, -40.0, -50.0, 0.2, 0.05)))
+        val full = fullRate
+        if (full || n % profile.accelEvery == 0L) imu { detector.onAccel(t, a.x.toFloat(), a.y.toFloat(), a.z.toFloat()) }
+        if (gyroscope && (full || n % profile.gyroEvery == 0L)) imu { detector.onGyro(t, rate.x.toFloat(), rate.y.toFloat(), rate.z.toFloat()) }
+        if (barometer && t >= nextBaro) { val p = pressureHpa; imu { detector.onPressure(t, p) }; nextBaro += 40_000_000L }
+        if (mic && t >= nextSound) {
+            collect(detector.onSound(pendingSound?.copy(tNs = t) ?: SoundFrame(t, -40.0, -50.0, 0.2, 0.05)))
             pendingSound = null
             nextSound += 32_000_000L
         }
-        if (gps && tNs >= nextGps) { collect(detector.onLocation(tNs, speedKmh, bearing)) }
-        if (tNs >= nextGps) nextGps += 1_000_000_000L
-        if (tNs >= nextTick) { collect(detector.onTick(tNs)); nextTick += 500_000_000L }
+        if (t >= nextGps) {
+            if (gps) { collect(detector.onLocation(t, speedKmh, bearing)); fixKmh += speedKmh }
+            nextGps += if (profile.adaptiveGps) LocationPlan.tier(fixKmh.takeLast(2), gpsBurst).intervalMs.coerceAtLeast(1_000) * 1_000_000 else 1_000_000_000L
+        }
+        val busy = detector.busy
+        if (t >= nextTick) {
+            if (!profile.ticksOnlyWhenBusy || busy) collect(detector.onTick(t))
+            nextTick += 500_000_000L
+        }
+        if (queue.isNotEmpty() && (full || t - queueStartNs >= profile.batchMs * 1_000_000)) flush()
+        updateBurst()
+    }
+
+    private fun imu(f: () -> CandidateResult?) {
+        if (profile.batchMs == 0L || fullRate) {
+            flush()
+            collect(f())
+        } else {
+            if (queue.isEmpty()) queueStartNs = tNs
+            queue += f
+        }
+    }
+
+    private fun flush() {
+        val batch = queue.toList()
+        queue.clear()
+        batch.forEach { collect(it()) }
+    }
+
+    /** The service enters burst once it has *processed* a jolt, i.e. after the batch arrives. */
+    private fun updateBurst() {
+        val active = detector.busy || detector.fired != null
+        if (active) {
+            calmSinceNs = -1
+            if (burstSinceNs < 0) burstSinceNs = tNs
+        } else if (burstSinceNs >= 0) {
+            if (calmSinceNs < 0) calmSinceNs = tNs
+            if (tNs - calmSinceNs >= PowerConfig.BURST_HOLD_MS * 1_000_000) { burstSinceNs = -1; calmSinceNs = -1 }
+        }
     }
 
     private fun collect(r: CandidateResult?) { if (r != null) results += r }
@@ -61,9 +150,9 @@ class Sim(
     /** Linear speed change; the car's acceleration shows up along +y. */
     fun ramp(seconds: Double, toKmh: Double) {
         val from = speedKmh
-        val n = (seconds * hz).toInt()
+        val steps = (seconds * hz).toInt()
         val accel = (toKmh - from) / 3.6 / seconds
-        for (i in 1..n) { speedKmh = from + (toKmh - from) * i / n; step(V3(0.0, accel, 0.0)) }
+        for (i in 1..steps) { speedKmh = from + (toKmh - from) * i / steps; step(V3(0.0, accel, 0.0)) }
     }
 
     /** Drive off from rest to [kmh] and cruise, so the heading axis is learnt. */
@@ -71,9 +160,9 @@ class Sim(
 
     /** Half-sine pulse of [g] peak along [dir] (phone axes) lasting [ms]. */
     fun pulse(ms: Double, g: Double, dir: V3) {
-        val n = (ms / 1000 * hz).toInt().coerceAtLeast(1)
+        val steps = (ms / 1000 * hz).toInt().coerceAtLeast(1)
         val u = dir.unit()
-        for (i in 0 until n) step(u * (g * GRAV * sin(PI * (i + 0.5) / n)))
+        for (i in 0 until steps) step(u * (g * GRAV * sin(PI * (i + 0.5) / steps)))
     }
 
     fun freeFall(ms: Double) { repeat((ms / 1000 * hz).toInt()) { step(rawOverride = V3(0.05, 0.03, 0.1)) } }

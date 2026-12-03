@@ -10,10 +10,17 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** End-to-end scenarios on synthetic traces. */
-class ScenarioTest {
+/**
+ * End-to-end scenarios on synthetic traces. Subclasses rerun every scenario under the
+ * battery plan's sampling, batching and GPS schedule ([WatchRateScenarioTest]).
+ */
+open class ScenarioTest {
+    protected open val profile: SimProfile = SimProfile.FULL
+    /** An 8 ms drop onto a hard floor can fall between 100 Hz samples and never open a candidate (still no alarm). */
+    protected open val resolvesShortDrops = true
+
     private fun sim(s: Sensitivity = Sensitivity.NORMAL, mic: Boolean = false, baro: Boolean = true, gyro: Boolean = true) =
-        Sim(CrashDetector(DetectionConfig(sensitivity = s)), mic = mic, barometer = baro, gyroscope = gyro)
+        Sim(CrashDetector(DetectionConfig(sensitivity = s)), mic = mic, barometer = baro, gyroscope = gyro, profile = profile)
 
     private fun Sim.why() = last?.let { "p=${it.score.probability} ${it.verdict} ${it.score.contributions} ${it.features}" } ?: "no candidate"
 
@@ -119,6 +126,7 @@ class ScenarioTest {
         s.pulse(8.0, 9.0, UP)
         s.stopped(6.0)
         assertTrue(s.fired.isEmpty())
+        if (!resolvesShortDrops && s.last == null) return
         assertEquals(s.why(), "not in a vehicle", s.last!!.verdict)
         assertTrue(s.last!!.features.freeFallMs > 300)
     }
@@ -143,6 +151,7 @@ class ScenarioTest {
         s.pulse(8.0, 8.0, UP)
         s.hold(10.0)
         assertTrue(s.why(), s.fired.isEmpty())
+        if (!resolvesShortDrops && s.last == null) return
         assertEquals("kept driving", s.last!!.verdict)
     }
 

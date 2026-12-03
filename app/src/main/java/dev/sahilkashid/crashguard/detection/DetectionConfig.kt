@@ -82,7 +82,8 @@ data class DetectionConfig(
     val gateSpeedKmh: Double = 15.0,
     val gateSpeedLookbackMs: Long = 60_000,
     val inVehicleFreshMs: Long = 10 * 60_000,
-    val speedAtImpactMaxAgeMs: Long = 2_500,
+    // Fixes come every 1-5 s with the battery-saving location plan, so look back far enough to find one.
+    val speedAtImpactMaxAgeMs: Long = 6_000,
 
     // After the impact.
     val stoppedKmh: Double = 5.0,
@@ -94,6 +95,9 @@ data class DetectionConfig(
 
     // Heading axis learning.
     val headingGravityTauS: Double = 20.0,
+    val headingLearnMaxGapMs: Long = 6_000,           // consecutive fixes at most this far apart
+    /** Sensor data may arrive in batches; when the accelerometer is this far behind, use wall time instead. */
+    val accelStaleMs: Long = 5_000,
 
     // Logging.
     val logGateRejectsAboveG: Double = 3.5,

@@ -27,7 +27,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +37,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothManager
+import android.os.Build
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.unit.dp
+import dev.sahilkashid.crashguard.trip.TripCoordinator
+import dev.sahilkashid.crashguard.trip.TripEvent
 import dev.sahilkashid.crashguard.alert.AlertController
 import dev.sahilkashid.crashguard.data.EmergencyContact
 import dev.sahilkashid.crashguard.data.Settings
@@ -82,14 +98,17 @@ private fun App() {
     val context = LocalContext.current
     val repo = CrashGuardApp.instance.settings
     val scope = rememberCoroutineScope()
-    val settings by repo.settings.collectAsState(initial = null)
-    val running by DrivingService.running.collectAsState()
-    val auto by DrivingService.autoStarted.collectAsState()
-    val speed by DrivingService.speedKmh.collectAsState()
-    val sensors by DrivingService.sensors.collectAsState()
+    val settings by repo.settings.collectAsStateWithLifecycle(initialValue = null)
+    // Lifecycle-aware: nothing is collected or recomposed while the app is in the background or the screen is off.
+    val running by DrivingService.running.collectAsStateWithLifecycle()
+    val auto by DrivingService.autoStarted.collectAsStateWithLifecycle()
+    val speed by DrivingService.speedKmh.collectAsStateWithLifecycle()
+    val sensors by DrivingService.sensors.collectAsStateWithLifecycle()
+    val power by DrivingService.power.collectAsStateWithLifecycle()
+    var carChoices by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
     val eventLog = CrashGuardApp.instance.events
-    val eventVersion by eventLog.version.collectAsState()
+    val eventVersion by eventLog.version.collectAsStateWithLifecycle()
     var events by remember { mutableStateOf<List<EventRecord>>(emptyList()) }
     LaunchedEffect(eventVersion, screen) {
         if (screen == Screen.Events) events = withContext(Dispatchers.IO) { eventLog.read() }
@@ -174,6 +193,7 @@ private fun App() {
             Screen.Home -> HomeScreen(
                 running = running,
                 auto = auto,
+                autoTrip = s.autoStart,
                 speedKmh = speed,
                 signals = sensors.mapNotNull {
                     when {
@@ -188,10 +208,10 @@ private fun App() {
                 contacts = s.contacts.size,
                 onToggle = {
                     if (running) {
-                        DrivingService.stop(context)
+                        DrivingService.stopByUser(context)
                     } else {
                         request(listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) {
-                            DrivingService.start(context, auto = false)
+                            DrivingService.startByUser(context)
                         }
                     }
                 },
@@ -247,6 +267,7 @@ private fun App() {
                             scope.launch {
                                 if (AutoStart.register(context)) {
                                     repo.setAutoStart(true)
+                                    TripCoordinator.send(context, TripEvent.AutoTrip(System.currentTimeMillis(), true))
                                 } else {
                                     Toast.makeText(context, "Couldn't register with Play services", Toast.LENGTH_SHORT).show()
                                 }
@@ -254,13 +275,66 @@ private fun App() {
                         }
                     } else {
                         AutoStart.unregister(context)
+                        TripCoordinator.send(context, TripEvent.AutoTrip(System.currentTimeMillis(), false))
                         scope.launch { repo.setAutoStart(false) }
                     }
                 },
+                onPickCar = {
+                    val perms = if (Build.VERSION.SDK_INT >= 31) listOf(Manifest.permission.BLUETOOTH_CONNECT) else emptyList()
+                    request(perms) {
+                        val paired = bondedDevices(context)
+                        if (paired.isEmpty()) {
+                            Toast.makeText(context, "No paired Bluetooth devices", Toast.LENGTH_SHORT).show()
+                        } else {
+                            carChoices = paired
+                        }
+                    }
+                },
+                onClearCar = { scope.launch { repo.setCarBluetooth("", "") } },
+                power = power,
                 onReset = { scope.launch { repo.resetTuning() } },
             )
         }
     }
+
+    carChoices?.let { list ->
+        CarPicker(list, onDismiss = { carChoices = null }) { picked ->
+            carChoices = null
+            scope.launch { repo.setCarBluetooth(picked.first, picked.second) }
+        }
+    }
+}
+
+@Composable
+private fun CarPicker(devices: List<Pair<String, String>>, onDismiss: () -> Unit, onPick: (Pair<String, String>) -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Palette.Indigo,
+        title = { Text("Your car", color = Palette.Text) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                devices.forEach { d ->
+                    Text(
+                        d.first,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Palette.Text,
+                        modifier = Modifier.fillMaxWidth().clickable { onPick(d) }.padding(vertical = 12.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("CANCEL", color = Palette.Lavender) } },
+    )
+}
+
+@SuppressLint("MissingPermission")
+private fun bondedDevices(context: Context): List<Pair<String, String>> = try {
+    context.getSystemService(BluetoothManager::class.java)?.adapter?.bondedDevices.orEmpty()
+        .map { (it.name ?: it.address) to it.address }
+        .sortedBy { it.first.lowercase() }
+} catch (_: SecurityException) {
+    emptyList()
 }
 
 private fun readContact(context: Context, uri: Uri): EmergencyContact? = try {

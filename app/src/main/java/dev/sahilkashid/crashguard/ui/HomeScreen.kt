@@ -51,6 +51,7 @@ import dev.sahilkashid.crashguard.ui.theme.Palette
 fun HomeScreen(
     running: Boolean,
     auto: Boolean,
+    autoTrip: Boolean,
     speedKmh: Double,
     signals: String,
     setupDone: Int,
@@ -83,8 +84,9 @@ fun HomeScreen(
             Spacer(Modifier.height(28.dp))
             Text(
                 when {
-                    running && auto -> "Auto-started · ${speedKmh.toInt()} km/h"
+                    running && auto -> "Auto trip · ${speedKmh.toInt()} km/h"
                     running -> "Watching · ${speedKmh.toInt()} km/h"
+                    autoTrip -> "Auto trip on · starts when you drive"
                     else -> "Tap to start driving mode"
                 },
                 style = MaterialTheme.typography.titleMedium,

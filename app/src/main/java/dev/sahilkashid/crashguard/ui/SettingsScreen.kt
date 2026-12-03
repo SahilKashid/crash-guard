@@ -41,6 +41,7 @@ import dev.sahilkashid.crashguard.data.EmergencyContact
 import dev.sahilkashid.crashguard.data.Settings
 import dev.sahilkashid.crashguard.detection.AlertDefaults
 import dev.sahilkashid.crashguard.detection.Sensitivity
+import dev.sahilkashid.crashguard.power.PowerStatus
 import dev.sahilkashid.crashguard.ui.theme.Palette
 
 @Composable
@@ -58,6 +59,9 @@ fun SettingsScreen(
     onSensitivity: (Sensitivity) -> Unit,
     onSound: (Boolean) -> Unit,
     onAutoStart: (Boolean) -> Unit,
+    onPickCar: () -> Unit,
+    onClearCar: () -> Unit,
+    power: PowerStatus,
     onReset: () -> Unit,
 ) {
     AuroraBackground(colors = listOf(Palette.Abyss, Palette.Indigo, Palette.Plum)) {
@@ -139,14 +143,46 @@ fun SettingsScreen(
                 )
             }
 
-            Card("SIGNALS") {
-                Toggle("Loud-bang cue", "Mic level only, nothing recorded", settings.soundDetection, onSound)
+            Card("TRIPS") {
                 Toggle(
-                    "Auto-start in a car",
-                    if (playServices) "Activity recognition" else "Needs Google Play services",
+                    "Auto trip detection",
+                    if (playServices) "Starts and stops Driving mode for you" else "Needs Google Play services",
                     settings.autoStart && playServices,
                     if (playServices) onAutoStart else { _ -> },
                 )
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Car Bluetooth", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            settings.carBtName.ifBlank { if (settings.carBtAddress.isBlank()) "Optional · instant start" else settings.carBtAddress },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (settings.carBtAddress.isBlank()) Palette.Muted else Palette.Mint,
+                        )
+                    }
+                    if (settings.carBtAddress.isNotBlank()) IconText("✕", color = Palette.Coral, onClick = onClearCar)
+                    Pill(if (settings.carBtAddress.isBlank()) "PICK" else "CHANGE", Modifier.width(104.dp), compact = true, onClick = onPickCar)
+                }
+            }
+
+            Card("SIGNALS") {
+                Toggle("Loud-bang cue", "Mic level only · uses more battery", settings.soundDetection, onSound)
+            }
+
+            Card("BATTERY") {
+                power.lines().forEachIndexed { i, line ->
+                    Text(
+                        line,
+                        style = if (i == 0) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
+                        color = if (i == 0) Palette.Mint else Palette.Muted,
+                    )
+                }
+                if (power.mode == null) {
+                    Text(
+                        if (settings.autoStart && playServices) "Activity Recognition watches for trips" else "Nothing runs",
+                        style = MaterialTheme.typography.bodyMedium, color = Palette.Muted,
+                    )
+                }
             }
 
             Pill("RESET TUNING", Modifier.fillMaxWidth(), onClick = onReset)

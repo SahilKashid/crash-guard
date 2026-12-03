@@ -15,8 +15,13 @@ data class Settings(
     val callRounds: Int = 3,
     /** Finish the chain by calling [callNumber] (e.g. 112). */
     val finalCall: Boolean = true,
+    /** Mic loudness cue. Off by default: an open mic keeps the CPU awake and costs battery. */
     val soundDetection: Boolean = false,
+    /** Auto trip detection: starts and stops Driving mode. Stored under the old auto-start key. */
     val autoStart: Boolean = false,
+    /** Optional car Bluetooth device whose connection starts (and disconnection ends) a trip. */
+    val carBtAddress: String = "",
+    val carBtName: String = "",
 )
 
 /** Stores contacts in one string. Unit/record separators never appear in names or numbers. */
