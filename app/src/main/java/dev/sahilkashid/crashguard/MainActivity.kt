@@ -54,6 +54,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.ui.unit.dp
 import dev.sahilkashid.crashguard.trip.TripCoordinator
 import dev.sahilkashid.crashguard.trip.TripEvent
+import dev.sahilkashid.crashguard.trip.TripLog
+import dev.sahilkashid.crashguard.trip.TripLogEntry
+import dev.sahilkashid.crashguard.trip.DetectorInputs
+import dev.sahilkashid.crashguard.trip.DetectorStatus
+import dev.sahilkashid.crashguard.driving.TripWatcher
+import dev.sahilkashid.crashguard.driving.TripWatcherService
 import dev.sahilkashid.crashguard.alert.AlertController
 import dev.sahilkashid.crashguard.data.EmergencyContact
 import dev.sahilkashid.crashguard.data.Settings
@@ -82,6 +88,25 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContent { CrashGuardTheme { App() } }
+        handleStart(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleStart(intent)
+    }
+
+    /** "Trip detected · tap to start": we're in the foreground now, so Android allows the start. */
+    private fun handleStart(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_START_DRIVING, false) != true) return
+        intent.removeExtra(EXTRA_START_DRIVING)
+        if (DrivingService.running.value) return
+        TripLog.log(this, "START", "You tapped Trip detected")
+        try { DrivingService.startByUser(this) } catch (t: Exception) { TripLog.error(this, "Start from tap failed", t) }
+    }
+
+    companion object {
+        const val EXTRA_START_DRIVING = "start_driving"
     }
 }
 
@@ -119,8 +144,20 @@ private fun App() {
 
     LifecycleResumeEffect(Unit) {
         refresh++
+        // Opening the app re-arms trip detection in case the phone dropped it.
+        scope.launch(Dispatchers.Default) {
+            val now = repo.current()
+            if (now.autoStart) AutoStart.register(context, "app opened")
+            TripWatcher.sync(context, now, "app opened")
+        }
         onPauseOrDispose { }
     }
+    val tripVersion by TripLog.version.collectAsStateWithLifecycle()
+    var tripLog by remember { mutableStateOf<List<TripLogEntry>>(emptyList()) }
+    LaunchedEffect(tripVersion, screen) {
+        if (screen == Screen.Events) tripLog = withContext(Dispatchers.IO) { TripLog.entries(context).asReversed() }
+    }
+    val tripState by TripCoordinator.state.collectAsStateWithLifecycle()
 
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         refresh++
@@ -149,7 +186,9 @@ private fun App() {
     fun act(check: Check) {
         when (check.kind) {
             CheckKind.RUNTIME -> {
-                if (check.id == "bgloc" && !Checks.granted(context, Manifest.permission.ACCESS_FINE_LOCATION)) {
+                if (check.id == "activity") {
+                    request(check.permissions) { scope.launch { repo.setAutoStart(true) } }
+                } else if (check.id == "bgloc" && !Checks.granted(context, Manifest.permission.ACCESS_FINE_LOCATION)) {
                     request(listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
                 } else {
                     request(check.permissions)
@@ -236,6 +275,16 @@ private fun App() {
                     }
                 },
                 onClear = { scope.launch(Dispatchers.IO) { eventLog.clear() } },
+                tripLog = tripLog,
+                onShareTripLog = {
+                    scope.launch {
+                        val text = withContext(Dispatchers.IO) { TripLog.exportText(context) }
+                        try { shareText(context, "Crash Guard trip detector log", text) } catch (_: Exception) {
+                            Toast.makeText(context, "Couldn't share", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onClearTripLog = { scope.launch(Dispatchers.IO) { TripLog.clear(context) } },
             )
             Screen.Setup -> SetupScreen(checks, ::act) { screen = Screen.Home }
             Screen.Settings -> SettingsScreen(
@@ -292,6 +341,8 @@ private fun App() {
                 },
                 onClearCar = { scope.launch { repo.setCarBluetooth("", "") } },
                 power = power,
+                detectorStatus = remember(refresh, tripVersion, tripState, s, running) { detectorStatus(context, s, tripState.snoozed, running) },
+                onTripWatcher = { on -> scope.launch { repo.setTripWatcher(on) } },
                 onReset = { scope.launch { repo.resetTuning() } },
             )
         }
@@ -326,6 +377,38 @@ private fun CarPicker(devices: List<Pair<String, String>>, onDismiss: () -> Unit
         confirmButton = {},
         dismissButton = { TextButton(onClick = onDismiss) { Text("CANCEL", color = Palette.Lavender) } },
     )
+}
+
+private fun detectorStatus(context: Context, s: Settings, snoozed: Boolean, driving: Boolean): List<String> {
+    val d = TripLog.diag(context)
+    val inputs = DetectorInputs(
+        autoOn = s.autoStart,
+        playServices = AutoStart.playServicesAvailable(context),
+        activityPermission = Checks.granted(context, Manifest.permission.ACTIVITY_RECOGNITION),
+        fineLocation = Checks.granted(context, Manifest.permission.ACCESS_FINE_LOCATION),
+        backgroundLocation = Checks.granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION),
+        notifications = Build.VERSION.SDK_INT < 33 || Checks.granted(context, Manifest.permission.POST_NOTIFICATIONS),
+        batteryUnrestricted = Checks.ignoringBattery(context),
+        carChosen = s.carBtAddress.isNotBlank(),
+        bluetoothPermission = Build.VERSION.SDK_INT < 31 || Checks.granted(context, Manifest.permission.BLUETOOTH_CONNECT),
+        registeredAtMs = d.registeredAtMs,
+        registerOk = d.registerOk,
+        registerError = d.registerError,
+        lastEventAtMs = d.lastEventAtMs,
+        lastEventText = d.lastEventText,
+        snoozed = snoozed,
+        driving = driving,
+        nowMs = System.currentTimeMillis(),
+    )
+    val lines = DetectorStatus.lines(inputs)
+    return if (s.autoStart) lines + (if (TripWatcherService.running.value) "Trip watcher running" else "Trip watcher not running") else lines
+}
+
+private fun shareText(context: Context, subject: String, text: String) {
+    val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+        .putExtra(Intent.EXTRA_SUBJECT, subject)
+        .putExtra(Intent.EXTRA_TEXT, text.ifBlank { "(empty)" })
+    context.startActivity(Intent.createChooser(send, "Share trip log").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
 @SuppressLint("MissingPermission")

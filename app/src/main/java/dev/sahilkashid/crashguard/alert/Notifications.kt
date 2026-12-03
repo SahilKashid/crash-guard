@@ -16,10 +16,14 @@ object Notifications {
     const val CHANNEL_DRIVING = "driving"
     const val CHANNEL_ALERT = "crash_alert"
     const val CHANNEL_RESULT = "alert_result"
+    const val CHANNEL_WATCHER = "trip_watcher"
+    const val CHANNEL_TRIP = "trip_detected"
     const val ID_DRIVING = 2001
     const val ID_ALERT = 2002
     const val ID_RESULT = 2003
     const val ID_TRIP_END = 2005
+    const val ID_TRIP_TAP = 2006
+    const val ID_WATCHER = 2007
 
     private const val ALERT_COLOR = 0xFFFF5D7A.toInt()
     private const val DRIVE_COLOR = 0xFF9CF6D6.toInt()
@@ -39,6 +43,17 @@ object Notifications {
                 enableVibration(false)
                 setBypassDnd(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            },
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_WATCHER, "Trip watcher", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Silent. Keeps auto trip detection alive while you're not driving."
+                setShowBadge(false)
+            },
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_TRIP, "Trip detected", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "When Android blocks Driving mode from starting by itself."
             },
         )
         nm.createNotificationChannel(
@@ -68,6 +83,41 @@ object Notifications {
             .setContentIntent(open)
             .addAction(0, "Stop", stop)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    /** The trip watcher's own notification: silent, no actions. */
+    fun watcher(context: Context): Notification {
+        val open = PendingIntent.getActivity(
+            context, 9, Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(context, CHANNEL_WATCHER)
+            .setSmallIcon(R.drawable.ic_stat_guard)
+            .setColor(DRIVE_COLOR)
+            .setContentTitle("Watching for trips")
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(open)
+            .build()
+    }
+
+    /** Android blocked a background start: one tap opens the app, which starts Driving mode. */
+    fun tripDetected(context: Context, reason: String): Notification {
+        val open = PendingIntent.getActivity(
+            context, 10, Intent(context, MainActivity::class.java).putExtra(MainActivity.EXTRA_START_DRIVING, true),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(context, CHANNEL_TRIP)
+            .setSmallIcon(R.drawable.ic_stat_guard)
+            .setColor(ALERT_COLOR)
+            .setContentTitle("Trip detected · tap to start Driving mode")
+            .setContentText("$reason. Android blocked the automatic start.")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setTimeoutAfter(30 * 60_000L)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .build()
     }
 

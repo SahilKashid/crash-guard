@@ -19,6 +19,8 @@ data class Settings(
     val soundDetection: Boolean = false,
     /** Auto trip detection: starts and stops Driving mode. Stored under the old auto-start key. */
     val autoStart: Boolean = false,
+    /** Keeps a tiny "Watching for trips" foreground service while auto trip detection is on, so the phone doesn't kill the app. */
+    val tripWatcher: Boolean = true,
     /** Optional car Bluetooth device whose connection starts (and disconnection ends) a trip. */
     val carBtAddress: String = "",
     val carBtName: String = "",

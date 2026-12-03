@@ -358,6 +358,54 @@ class TripEngineTest {
         assertTrue(t.driving)
     }
 
+    // ---- 0.3.0 field bug: a manual stop at home blocked every later auto-start. ----
+
+    @Test
+    fun manualStopWithoutATripDoesNotSnooze() {
+        val t = Trip()
+        t.send(ManualStart(10 * S)) // trying Driving mode at home
+        t.send(ManualStop(40 * S))
+        assertFalse(t.state.snoozed)
+        t.send(ArActivity(3_600 * S, Activity.IN_VEHICLE, 80)) // the real drive, an hour later
+        assertTrue("auto-start works after a test at home", t.driving)
+    }
+
+    @Test
+    fun aStuckSnoozeFromTheOldBuildIsCleared() {
+        // What 0.3.0 saved after a manual stop with no travel: snoozed, never moved, and no stop time.
+        val t = Trip()
+        t.state = t.state.copy(snoozed = true, snoozeAtMs = -1, lastMovingMs = -1)
+        t.send(ArActivity(100 * S, Activity.IN_VEHICLE, 80))
+        assertTrue(t.driving)
+    }
+
+    @Test
+    fun snoozeHoldsWhileMovingAndEndsAfterParking() {
+        val t = Trip()
+        t.send(ArEnter(0))
+        t.speeds(5, 60, 40.0)
+        t.send(ManualStop(70 * S))
+        assertTrue(t.state.snoozed)
+        t.speeds(75, 600, 50.0) // keeps driving: stays snoozed
+        assertTrue(t.state.snoozed)
+        assertFalse(t.driving)
+        t.idle(700, 300) // parked 5 min
+        assertFalse(t.state.snoozed)
+        t.send(ArActivity(1_100 * S, Activity.IN_VEHICLE, 80))
+        assertTrue(t.driving)
+    }
+
+    @Test
+    fun snoozeNeverOutlastsTwoHours() {
+        val t = Trip()
+        t.send(ArEnter(0))
+        t.speeds(5, 60, 40.0)
+        t.send(ManualStop(70 * S))
+        t.speeds(75, 2 * 3_600, 60.0, everyS = 30) // a long motorway drive after stopping it
+        t.send(ArActivity((75 + 2 * 3_600 + 30) * S, Activity.IN_VEHICLE, 90))
+        assertTrue("auto-start comes back after 2 h", t.driving)
+    }
+
     @Test
     fun turningTheSettingOffCancelsTheProbe() {
         val t = Trip()
@@ -378,7 +426,7 @@ class TripCodecTest {
     fun roundTrips() {
         val s = TripState(autoTrip = true, driving = true, auto = true, startedAtMs = 5, movedSinceStart = true, lastMovingMs = 9,
             exitAtMs = 11, walkAtMs = 12, bikeAtMs = 13, vehicleHintAtMs = 14, carBt = true, carMode = false, unlinkAtMs = 15,
-            snoozed = true, runStartMs = 16, runLastMs = 17, probeUntilMs = 18)
+            snoozed = true, snoozeAtMs = 19, runStartMs = 16, runLastMs = 17, probeUntilMs = 18)
         assertEquals(s, TripCodec.decode(TripCodec.encode(s)))
     }
 

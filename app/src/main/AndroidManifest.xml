@@ -19,6 +19,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
@@ -61,7 +64,20 @@
         <service
             android:name=".driving.DrivingService"
             android:exported="false"
-            android:foregroundServiceType="location|microphone" />
+            android:foregroundServiceType="location|microphone|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Crash detection while driving. specialUse is only a placeholder when Android refuses the location type." />
+        </service>
+
+        <service
+            android:name=".driving.TripWatcherService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps automatic car-trip detection (Activity Recognition, car Bluetooth, car mode) alive so crash detection can start when a drive begins. Uses no sensors or location itself." />
+        </service>
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -76,6 +92,7 @@
         <receiver android:name=".alert.AlertActionReceiver" android:exported="false" />
         <receiver android:name=".driving.TransitionReceiver" android:exported="false" />
         <receiver android:name=".driving.TripLocationReceiver" android:exported="false" />
+        <receiver android:name=".driving.StartRetryReceiver" android:exported="false" />
         <receiver android:name=".driving.CarLinkReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />

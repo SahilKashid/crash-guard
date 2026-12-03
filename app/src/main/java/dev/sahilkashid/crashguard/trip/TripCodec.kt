@@ -14,7 +14,7 @@ object TripCodec {
         .put("lastMovingMs", s.lastMovingMs).put("exitAtMs", s.exitAtMs).put("walkAtMs", s.walkAtMs)
         .put("bikeAtMs", s.bikeAtMs).put("vehicleHintAtMs", s.vehicleHintAtMs)
         .put("carBt", s.carBt).put("carMode", s.carMode).put("unlinkAtMs", s.unlinkAtMs)
-        .put("snoozed", s.snoozed).put("runStartMs", s.runStartMs).put("runLastMs", s.runLastMs)
+        .put("snoozed", s.snoozed).put("snoozeAtMs", s.snoozeAtMs).put("runStartMs", s.runStartMs).put("runLastMs", s.runLastMs)
         .put("probeUntilMs", s.probeUntilMs)
         .toString()
 
@@ -32,6 +32,7 @@ object TripCodec {
                 vehicleHintAtMs = j.optLong("vehicleHintAtMs", d.vehicleHintAtMs),
                 carBt = j.optBoolean("carBt", d.carBt), carMode = j.optBoolean("carMode", d.carMode),
                 unlinkAtMs = j.optLong("unlinkAtMs", d.unlinkAtMs), snoozed = j.optBoolean("snoozed", d.snoozed),
+                snoozeAtMs = j.optLong("snoozeAtMs", d.snoozeAtMs),
                 runStartMs = j.optLong("runStartMs", d.runStartMs), runLastMs = j.optLong("runLastMs", d.runLastMs),
                 probeUntilMs = j.optLong("probeUntilMs", d.probeUntilMs),
             )

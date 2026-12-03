@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import dev.sahilkashid.crashguard.data.EventRecord
+import dev.sahilkashid.crashguard.trip.TripLogEntry
 import dev.sahilkashid.crashguard.ui.theme.Palette
 import java.io.File
 import java.time.Instant
@@ -49,8 +50,19 @@ import java.util.Locale
 
 private val timeFmt = DateTimeFormatter.ofPattern("d MMM, h:mm:ss a", Locale.US)
 
+private enum class EventsTab(val label: String) { CRASHES("CRASHES"), TRIPS("TRIP LOG") }
+
 @Composable
-fun EventsScreen(events: List<EventRecord>, onBack: () -> Unit, onExport: () -> Unit, onClear: () -> Unit) {
+fun EventsScreen(
+    events: List<EventRecord>,
+    onBack: () -> Unit,
+    onExport: () -> Unit,
+    onClear: () -> Unit,
+    tripLog: List<TripLogEntry> = emptyList(),
+    onShareTripLog: () -> Unit = {},
+    onClearTripLog: () -> Unit = {},
+) {
+    var tab by rememberSaveable { mutableStateOf(EventsTab.CRASHES) }
     AuroraBackground(colors = listOf(Palette.Indigo, Palette.Plum, Palette.Abyss)) {
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 20.dp)) {
             Spacer(Modifier.height(12.dp))
@@ -59,14 +71,26 @@ fun EventsScreen(events: List<EventRecord>, onBack: () -> Unit, onExport: () -> 
                 Spacer(Modifier.width(14.dp))
                 Text("Events", style = MaterialTheme.typography.headlineLarge)
                 Spacer(Modifier.weight(1f))
-                Text("${events.size}", style = MaterialTheme.typography.titleLarge, color = Palette.Lavender)
+                Text(
+                    "${if (tab == EventsTab.CRASHES) events.size else tripLog.size}",
+                    style = MaterialTheme.typography.titleLarge, color = Palette.Lavender,
+                )
             }
             Spacer(Modifier.height(12.dp))
+            SegmentedPills(EventsTab.entries, tab, label = { it.label }, onSelect = { tab = it })
+            Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Pill("EXPORT", Modifier.weight(1f), color = Palette.Mint, textColor = Palette.Night, onClick = onExport)
-                Pill("CLEAR", Modifier.weight(1f), onClick = onClear)
+                if (tab == EventsTab.CRASHES) {
+                    Pill("EXPORT", Modifier.weight(1f), color = Palette.Mint, textColor = Palette.Night, onClick = onExport)
+                    Pill("CLEAR", Modifier.weight(1f), onClick = onClear)
+                } else {
+                    Pill("SHARE", Modifier.weight(1f), color = Palette.Mint, textColor = Palette.Night, onClick = onShareTripLog)
+                    Pill("CLEAR", Modifier.weight(1f), onClick = onClearTripLog)
+                }
             }
-            if (events.isEmpty()) {
+            if (tab == EventsTab.TRIPS) {
+                TripLogList(tripLog)
+            } else if (events.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text("No candidates yet", style = MaterialTheme.typography.titleMedium, color = Palette.Muted)
                 }
@@ -74,6 +98,43 @@ fun EventsScreen(events: List<EventRecord>, onBack: () -> Unit, onExport: () -> 
                 LazyColumn(contentPadding = PaddingValues(vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(events, key = { it.atMs.toString() + it.verdict }) { EventCard(it) }
                 }
+            }
+        }
+    }
+}
+
+private val logTimeFmt = DateTimeFormatter.ofPattern("d MMM HH:mm:ss", Locale.US)
+
+private fun kindColor(kind: String) = when (kind) {
+    "ERR" -> Palette.Coral
+    "START", "STOP", "TRIP" -> Palette.Mint
+    "REG", "SYS", "PROBE" -> Palette.Lavender
+    else -> Palette.Sky
+}
+
+/** Newest first. Every signal the trip detector received, and what it did. */
+@Composable
+private fun TripLogList(entries: List<TripLogEntry>) {
+    if (entries.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("Nothing logged yet", style = MaterialTheme.typography.titleMedium, color = Palette.Muted)
+        }
+        return
+    }
+    LazyColumn(contentPadding = PaddingValues(vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(entries) { e ->
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Palette.Glass).padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Column(Modifier.width(78.dp)) {
+                    Text(e.kind, style = MaterialTheme.typography.labelSmall, color = kindColor(e.kind))
+                    Text(
+                        logTimeFmt.format(Instant.ofEpochMilli(e.atMs).atZone(ZoneId.systemDefault())),
+                        style = MaterialTheme.typography.labelSmall, color = Palette.Muted,
+                    )
+                }
+                Text(e.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
             }
         }
     }

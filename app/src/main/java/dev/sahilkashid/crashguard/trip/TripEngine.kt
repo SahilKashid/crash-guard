@@ -57,6 +57,8 @@ data class TripConfig(
     val walkConfidence: Int = 70,
     val walkStopMs: Long = 90_000,
     val unlinkStopMs: Long = 60_000,
+    /** A manual stop never blocks auto-start for longer than this, whatever the evidence says. */
+    val maxSnoozeMs: Long = 2 * 60 * 60_000L,
 )
 
 /** Persisted between broadcasts. -1 means "never". */
@@ -75,6 +77,8 @@ data class TripState(
     val carMode: Boolean = false,
     val unlinkAtMs: Long = -1,
     val snoozed: Boolean = false,
+    /** When the manual stop that snoozed auto-start happened, or -1. */
+    val snoozeAtMs: Long = -1,
     val runStartMs: Long = -1,
     val runLastMs: Long = -1,
     val probeUntilMs: Long = -1,
@@ -111,7 +115,7 @@ object TripEngine {
                 actions += TripAction.Stop(reason)
             }
         } else {
-            if (s.snoozed && endReason(s, at, c) != null) s = s.copy(snoozed = false)
+            if (s.snoozed && snoozeOver(s, at, c)) s = s.copy(snoozed = false, snoozeAtMs = -1)
             val start = if (s.snoozed) null else startReason(s, s0, e, c)
             if (start != null) {
                 s = s.copy(
@@ -133,7 +137,7 @@ object TripEngine {
 
     /** Folds the event into the evidence. */
     private fun observe(s: TripState, e: TripEvent, c: TripConfig): TripState = when (e) {
-        is TripEvent.AutoTrip -> if (e.on) s.copy(autoTrip = true) else s.copy(autoTrip = false, snoozed = false)
+        is TripEvent.AutoTrip -> if (e.on) s.copy(autoTrip = true) else s.copy(autoTrip = false, snoozed = false, snoozeAtMs = -1)
         is TripEvent.ArEnter -> s.copy(exitAtMs = -1, lastMovingMs = e.atMs).moved()
         is TripEvent.ArExit -> s.copy(exitAtMs = e.atMs)
         is TripEvent.ArActivity -> when (e.type) {
@@ -166,12 +170,30 @@ object TripEngine {
         is TripEvent.CarBluetooth -> linkChange(s.copy(carBt = e.connected), s, e.atMs)
         is TripEvent.CarMode -> linkChange(s.copy(carMode = e.on), s, e.atMs)
         is TripEvent.ManualStart -> s.copy(
-            driving = true, auto = false, startedAtMs = e.atMs, movedSinceStart = false, snoozed = false,
+            driving = true, auto = false, startedAtMs = e.atMs, movedSinceStart = false, snoozed = false, snoozeAtMs = -1,
             exitAtMs = -1, walkAtMs = -1, unlinkAtMs = -1,
         )
-        is TripEvent.ManualStop -> s.copy(driving = false, auto = false, snoozed = s.autoTrip)
+        // Snooze only when a trip is under way. Stopping a test run at home must not block the next drive.
+        is TripEvent.ManualStop -> if (s.autoTrip && inTrip(s, e.atMs, c)) {
+            s.copy(driving = false, auto = false, snoozed = true, snoozeAtMs = e.atMs)
+        } else {
+            s.copy(driving = false, auto = false, snoozed = false, snoozeAtMs = -1)
+        }
         is TripEvent.ServiceStopped -> s.copy(driving = false, auto = false)
         is TripEvent.Tick -> s
+    }
+
+    /** Recent travel evidence: we're in a trip that a manual stop can snooze. */
+    fun inTrip(s: TripState, at: Long, c: TripConfig = TripConfig()): Boolean =
+        s.carLinked || (s.lastMovingMs >= 0 && at - s.lastMovingMs < c.stationaryStopMs)
+
+    /**
+     * The snoozed trip is over: the usual end rules, timed from the later of the last movement and the
+     * stop. A snooze saved by 0.3.0 without a time, or older than [TripConfig.maxSnoozeMs], is over.
+     */
+    fun snoozeOver(s: TripState, at: Long, c: TripConfig = TripConfig()): Boolean {
+        if (s.snoozeAtMs < 0 || at - s.snoozeAtMs >= c.maxSnoozeMs) return true
+        return endReason(s.copy(driving = false, lastMovingMs = maxOf(s.lastMovingMs, s.snoozeAtMs)), at, c) != null
     }
 
     private fun TripState.moved() = if (driving) copy(movedSinceStart = true) else this

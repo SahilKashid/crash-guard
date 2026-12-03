@@ -63,6 +63,8 @@ fun SettingsScreen(
     onClearCar: () -> Unit,
     power: PowerStatus,
     onReset: () -> Unit,
+    detectorStatus: List<String> = emptyList(),
+    onTripWatcher: (Boolean) -> Unit = {},
 ) {
     AuroraBackground(colors = listOf(Palette.Abyss, Palette.Indigo, Palette.Plum)) {
         Column(
@@ -150,6 +152,24 @@ fun SettingsScreen(
                     settings.autoStart && playServices,
                     if (playServices) onAutoStart else { _ -> },
                 )
+                if (settings.autoStart) {
+                    Toggle("Trip watcher", "Keeps detection alive · silent notification", settings.tripWatcher, onTripWatcher)
+                }
+                if (detectorStatus.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("Detector status", style = MaterialTheme.typography.labelSmall, color = Palette.Lavender)
+                    detectorStatus.forEachIndexed { i, line ->
+                        Text(
+                            line,
+                            style = if (i == 0) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
+                            color = when {
+                                line.startsWith("Missing") || line.startsWith("Not registered") || line.endsWith("not running") -> Palette.Coral
+                                i == 0 -> Palette.Mint
+                                else -> Palette.Muted
+                            },
+                        )
+                    }
+                }
                 Spacer(Modifier.height(6.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {

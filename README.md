@@ -60,7 +60,7 @@ The goal: as little battery as possible without weakening detection.
 | Sensor samples handled | ~1,000/s | ~325/s (burst only on a candidate) |
 | GPS fixes at cruise | 60/min | 12/min |
 | Rough drain while driving | ~8–12 %/hour | ~3–6 %/hour, mostly GPS |
-| Not driving, auto trip on | negligible (AR transitions) | well under 1 %/hour (AR updates, passive location) |
+| Not driving, auto trip on | negligible (AR transitions) | well under 1 %/hour (AR updates, passive location; the trip watcher adds about nothing) |
 
 Settings › Battery shows the live mode (sensor hub batching, or CPU kept awake), the watch rates and the location tier.
 
@@ -90,6 +90,24 @@ Settings › Battery shows the live mode (sensor hub batching, or CPU kept awake
 - **stationary for 4 min** (10 min while the car Bluetooth is still connected, or after a manual start that never moved).
 
 Red lights and traffic don't stop it: crawling counts as moving, and being in a vehicle resets the clock. A notification says *Trip ended. Driving mode off*. If you stop Driving mode yourself during a trip, auto-start waits until that trip ends.
+
+If you stop Driving mode yourself while you aren't travelling (trying it at home, say), auto-start isn't paused at all. A pause never lasts more than 2 hours.
+
+### Trip watcher
+
+**Settings › Trip watcher** (on by default with auto trip detection) runs a tiny foreground service with a silent *Watching for trips* notification. It uses no sensors, no location, no wake lock and no timers. It exists so the phone treats Crash Guard as active: Samsung can otherwise put a closed app to sleep and stop delivering its Activity Recognition, Bluetooth and location broadcasts. It also re-registers those signals when it starts, and listens for car mode, which only reaches running apps. It starts again after a reboot and an app update, stays on when you swipe the app away, and Android restarts it if it's killed. When a trip starts it asks for full Driving mode as usual.
+
+Battery cost: close to zero. A foreground service that does no work doesn't wake the CPU; the cost is the app staying in memory (tens of MB of RAM). Turn it off if you'd rather not see the notification; detection then depends on Samsung delivering broadcasts to a closed app.
+
+### When a background start is blocked
+
+Android limits starting Driving mode from the background. Crash Guard asks normally; if Android refuses, it retries once from an exact alarm 2 s later; if that fails too, it posts **Trip detected · tap to start Driving mode**. Every attempt and refusal goes in the trip log. With **Unrestricted battery** and **Location · all the time** allowed, background starts should go through.
+
+### Diagnostics
+
+- **Events › TRIP LOG** keeps every Activity Recognition, Bluetooth, car-mode and location signal the detector received, every registration, every start attempt and any error, newest first (about the last 1,000 lines). **SHARE** sends it as text.
+- **Settings › Detector status** shows whether trip detection is registered and when, the last signal and when it came, anything missing (permissions, unrestricted battery) and whether the trip watcher runs.
+- Trip detection re-registers when the app opens, at every app start (at most hourly), on boot, after an update, when the trip watcher starts, and every 6 hours from an inexact alarm.
 
 Caveats: the probe and passive location need *Location · all the time* and Play services. Starting from the background needs **Unrestricted battery**. A jam stopped dead for over 4 minutes with no car Bluetooth and no vehicle signal from Activity Recognition can end the trip; it restarts once you move.
 
@@ -149,7 +167,8 @@ Ask each emergency contact to **star you / mark you as a favourite** and allow y
    - **Emergency contacts:** add them, then put them in calling order.
    - **Unrestricted battery:** Allow.
    - **Never sleeping apps (Samsung):** *Settings › Battery › Background usage limits › Never sleeping apps › +*, then add Crash Guard. Also check that *App info › Battery* is **Unrestricted**.
-   - Optional: **Appear on top**, **Microphone** (loud-bang cue, uses more battery), **Physical activity** (auto trip detection and in-vehicle context), **Nearby devices** (car Bluetooth).
+   - **Auto trip detection:** Allow *Physical activity*. This also turns auto trip detection on.
+   - Optional: **Appear on top**, **Microphone** (loud-bang cue, uses more battery), **Nearby devices** (car Bluetooth).
 4. **Settings:** set the call order, rounds, final number, countdown and Sensitivity (start with Normal). Turn on **Auto trip detection** and pick your **Car Bluetooth** if you have one.
 5. Tap **TEST CRASH**, then **LOCK TEST** with the screen locked. Check that the planned call chain is right.
 6. Drive with the phone in a **fixed mount**. A loose phone gives weaker and less consistent readings. Afterwards, look at **EVENTS** to see what it noticed.

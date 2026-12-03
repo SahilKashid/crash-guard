@@ -51,6 +51,7 @@ import dev.sahilkashid.crashguard.power.SensorPlanner
 import dev.sahilkashid.crashguard.power.SensorRate
 import dev.sahilkashid.crashguard.trip.TripCoordinator
 import dev.sahilkashid.crashguard.trip.TripEvent
+import dev.sahilkashid.crashguard.trip.TripLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -126,12 +127,15 @@ class DrivingService : Service(), LocationListener {
             return START_NOT_STICKY
         }
         val auto = intent?.getBooleanExtra(EXTRA_AUTO, false) == true
-        if (!goForeground(auto)) {
+        val attempt = intent?.getIntExtra(EXTRA_ATTEMPT, 0) ?: 0
+        if (!goForeground(auto, attempt)) {
             stopSelf()
             return START_NOT_STICKY
         }
         if (!started) {
             started = true
+            TripLog.log(this, "START", "Driving mode on (${if (auto) "auto trip" else "manual"}${if (intent == null) ", restarted by Android" else ""})")
+            Notifications.cancel(this, Notifications.ID_TRIP_TAP)
             _running.value = true
             _autoStarted.value = auto
             begin()
@@ -141,13 +145,15 @@ class DrivingService : Service(), LocationListener {
         return START_STICKY
     }
 
-    private fun goForeground(auto: Boolean): Boolean {
+    private fun goForeground(auto: Boolean, attempt: Int): Boolean {
         if (!has(Manifest.permission.ACCESS_FINE_LOCATION)) {
             toast("Crash Guard needs precise location")
+            if (auto) TripCoordinator.startFailed(this, "no precise location", null, attempt = 1)
             return false
         }
         val notification = Notifications.driving(this, auto)
-        val withMic = has(Manifest.permission.RECORD_AUDIO) && Build.VERSION.SDK_INT >= 30
+        // A background (auto) start never gets the mic, and asking for it only risks a SecurityException.
+        val withMic = !auto && has(Manifest.permission.RECORD_AUDIO) && Build.VERSION.SDK_INT >= 30
         val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or
             (if (withMic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
         return try {
@@ -160,7 +166,16 @@ class DrivingService : Service(), LocationListener {
                 ServiceCompat.startForeground(this, Notifications.ID_DRIVING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
                 micInForeground = false
                 true
-            } catch (_: Exception) {
+            } catch (t: Exception) {
+                // Typically: started from the background without "Location · all the time" (Android 14+).
+                if (auto) TripCoordinator.startFailed(this, "startForeground", t, attempt) else TripLog.error(this, "Driving mode refused", t)
+                // Android requires startForeground after startForegroundService, or it crashes the app.
+                // Satisfy it with the permission-free type for the moment before stopping.
+                if (Build.VERSION.SDK_INT >= 34) {
+                    try {
+                        ServiceCompat.startForeground(this, Notifications.ID_DRIVING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                    } catch (_: Exception) {}
+                }
                 false
             }
         }
@@ -175,7 +190,7 @@ class DrivingService : Service(), LocationListener {
         }
         registerWatch()
         startPassive()
-        AutoStart.register(this) // Activity Recognition context for the detector's gate, when allowed
+        AutoStart.register(this, "driving mode") // Activity Recognition context for the detector's gate, when allowed
         handler.post { evaluateLocation() }
         registerCarMode()
 
@@ -490,7 +505,9 @@ class DrivingService : Service(), LocationListener {
         cpuLock?.let { if (it.isHeld) it.release() }
         burstLock?.let { if (it.isHeld) it.release() }
         val app = applicationContext
-        bg {
+        // A start that never went foreground was already reported by goForeground.
+        if (started) bg {
+            TripLog.log(app, "STOP", "Driving mode off")
             TripCoordinator.send(app, TripEvent.ServiceStopped(System.currentTimeMillis()))
             if (!TripCoordinator.current(app).autoTrip) AutoStart.unregister(app)
         }
@@ -517,6 +534,10 @@ class DrivingService : Service(), LocationListener {
     companion object {
         const val ACTION_STOP = "dev.sahilkashid.crashguard.STOP_DRIVING"
         const val EXTRA_AUTO = "auto"
+        const val EXTRA_ATTEMPT = "attempt"
+
+        /** When the last start was asked for, so a slow start isn't mistaken for a dead one. */
+        @Volatile var lastStartRequestMs = 0L
 
         private val _running = MutableStateFlow(false)
         val running: StateFlow<Boolean> = _running
@@ -531,10 +552,11 @@ class DrivingService : Service(), LocationListener {
         private val _power = MutableStateFlow(PowerStatus())
         val power: StateFlow<PowerStatus> = _power
 
-        fun start(context: Context, auto: Boolean) {
+        fun start(context: Context, auto: Boolean, attempt: Int = 0) {
+            lastStartRequestMs = System.currentTimeMillis()
             ContextCompat.startForegroundService(
                 context,
-                Intent(context, DrivingService::class.java).putExtra(EXTRA_AUTO, auto),
+                Intent(context, DrivingService::class.java).putExtra(EXTRA_AUTO, auto).putExtra(EXTRA_ATTEMPT, attempt),
             )
         }
 
