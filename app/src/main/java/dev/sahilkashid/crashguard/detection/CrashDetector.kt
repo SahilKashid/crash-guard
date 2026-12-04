@@ -95,7 +95,10 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
         gyro.add(tNs, x, y, z)
         val dt = if (lastGyroNs < 0) 0.0 else ((tNs - lastGyroNs).coerceAtMost(100 * MS)) / 1e9
         lastGyroNs = tNs
-        val w = sqrt((x * x + y * y + z * z).toDouble())
+        // Only roll/pitch (rotation about horizontal axes) can open a candidate. Yaw about gravity is the car turning.
+        val om = V3(x.toDouble(), y.toDouble(), z.toDouble())
+        val up = gravityLp?.unit()
+        val w = if (up == null || up.norm == 0.0) om.norm else (om - up * (om dot up)).norm
         rotationAccumDeg = rotationAccumDeg * exp(-dt / config.rotationDecayS) + Math.toDegrees(w * dt)
         if (rotationAccumDeg >= config.rotationTriggerDeg) trigger(tNs, "rotation", 0.0)
         return advance(tNs)
@@ -207,7 +210,9 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
         val imp = c.impact!!
         val latest = speeds.lastOrNull()
         val gpsFresh = latest != null && tNs - latest.tNs <= config.gpsFreshMs * MS && latest.tNs > c.t0
-        val atImpact = speeds.filter { it.tNs in (c.t0 - config.speedAtImpactMaxAgeMs * MS)..(c.t0 + 500 * MS) }.maxOfOrNull { it.kmh }
+        // Speed right before the trigger: the newest fix, not the fastest of the last few seconds,
+        // so slowing down for a turn isn't later read as a crash-like speed drop.
+        val atImpact = speeds.lastOrNull { it.tNs in (c.t0 - config.speedAtImpactMaxAgeMs * MS)..(c.t0 + 500 * MS) }?.kmh
         val after = if (gpsFresh) latest!!.kmh else null
         val movingAfter = speeds.filter { it.tNs >= c.t0 + config.movingAfterMinDelayMs * MS }.maxOfOrNull { it.kmh }
         val drop = if (atImpact != null && atImpact >= config.stoppedKmh && after != null) {
@@ -227,6 +232,22 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
                 .maxOfOrNull { bearingDiff(p, it.bearingDeg!!) }
         }
         val gNow = imp.gravityBefore
+        val sens = config.sensitivity
+        val genuine = imp.peakG >= sens.impactFloorG && imp.jerkGps >= sens.jerkFloorGps
+        // The tilt must still be there at decision time, not just a phone that wobbled.
+        val tiltNow = FeatureExtractor.mean(accel, tNs - S, tNs)?.let { gNow.angleDeg(it) } ?: imp.orientationDeg
+        val rollover = imp.rotationDeg >= config.rolloverRotationDeg &&
+            imp.orientationDeg >= config.rolloverTiltDeg && tiltNow >= config.rolloverTiltDeg
+        val turn = turnEvidence(imp, headingChange)
+        val corroboration = listOf(
+            (drop ?: 0.0) >= 0.5,
+            still >= 2.0,
+            (imp.pressureHpa ?: 0.0) >= 0.3,
+            (imp.loudnessDbfs ?: -99.0) >= -6.0 && (imp.soundShape ?: 0.0) >= 0.5,
+            imp.deltaVKmh >= 8.0,
+            c.secondary >= 1,
+            imp.rotationDeg >= 90.0,
+        ).count { it }
         val features = CrashFeatures(
             trigger = c.trigger,
             peakG = imp.peakG,
@@ -253,13 +274,22 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
             gatePassed = c.gate,
             accelHz = imp.accelHz,
             gyroAvailable = sawGyro,
+            yawDeg = imp.yawDeg,
+            turn = turn,
+            genuineImpact = genuine,
+            confirmedRollover = rollover,
+            corroboration = corroboration,
         )
         val score = CrashClassifier.score(features, config.weights)
-        val fire = c.gate && score.probability >= config.sensitivity.fireProbability
+        val impactOk = genuine || rollover
+        val backed = corroboration >= sens.minCorroboration || rollover
+        val fire = c.gate && impactOk && backed && score.probability >= sens.fireProbability
         val verdict = when {
             !c.gate -> "not in a vehicle"
             fire -> "fired"
             movingAfter != null && movingAfter >= config.weights.movingAfter.ramp.hi -> "kept driving"
+            !impactOk -> if (turn >= 0.5) "turn, no impact" else "no sharp impact"
+            !backed -> "not enough corroboration"
             else -> "below threshold"
         }
         val result = CandidateResult(features, score, config.sensitivity, fire, verdict, c.t0)
@@ -277,6 +307,18 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
             s++
         }
         return s.toDouble()
+    }
+
+    /**
+     * 0..1 evidence that the event was an ordinary turn: real yaw about gravity, a GPS bearing change
+     * that agrees with it, little roll/pitch, and no hard hit. 0.5 when GPS can't confirm the bearing.
+     */
+    private fun turnEvidence(imp: ImpactPart, headingChange: Double?): Double {
+        val yaw = abs(imp.yawDeg)
+        if (yaw < config.turnMinYawDeg || imp.peakG >= config.turnMaxPeakG || imp.rotationDeg >= 90.0) return 0.0
+        if (headingChange == null) return 0.5
+        val expected = minOf(yaw, 180.0)
+        return if (headingChange >= 0.5 * expected) 1.0 else 0.0
     }
 
     private fun bearingDiff(a: Double, b: Double): Double {

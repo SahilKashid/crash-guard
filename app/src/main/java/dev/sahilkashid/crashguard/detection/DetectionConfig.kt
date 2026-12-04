@@ -5,10 +5,20 @@ package dev.sahilkashid.crashguard.detection
  * Time is nanoseconds on the elapsed-realtime clock unless a name says otherwise.
  * Accelerations are in g, speeds in km/h, rotation in degrees, pressure in hPa.
  */
-enum class Sensitivity(val label: String, val fireProbability: Double) {
-    LOW("Low", 0.85),
-    NORMAL("Normal", 0.70),
-    HIGH("High", 0.50),
+/**
+ * How sure the detector must be. Beyond the score threshold, each level sets the smallest genuine
+ * impact (peak g and jerk) and how many independent signals must back it up.
+ */
+enum class Sensitivity(
+    val label: String,
+    val fireProbability: Double,
+    val impactFloorG: Double,
+    val jerkFloorGps: Double,
+    val minCorroboration: Int,
+) {
+    LOW("Low", 0.85, impactFloorG = 3.0, jerkFloorGps = 80.0, minCorroboration = 2),
+    NORMAL("Normal", 0.70, impactFloorG = 2.5, jerkFloorGps = 60.0, minCorroboration = 1),
+    HIGH("High", 0.50, impactFloorG = 2.5, jerkFloorGps = 50.0, minCorroboration = 1),
     ;
 
     companion object {
@@ -44,6 +54,8 @@ data class Weights(
     val secondaryImpacts: Term = Term(0.5, Ramp(0.0, 2.0)),   // extra triggers during the event
     val movingAfter: Term = Term(-4.0, Ramp(10.0, 20.0)),     // km/h still being driven afterwards
     val freeFall: Term = Term(-5.0, Ramp(60.0, 250.0)),       // ms of free fall before the impact (dropped phone)
+    /** Evidence of an ordinary turn (0..1), see [CrashFeatures.turn]. */
+    val turn: Double = -4.0,
 )
 
 data class DetectionConfig(
@@ -70,6 +82,16 @@ data class DetectionConfig(
     val gravityAfterToMs: Long = 3_000,
     val rotationFromMs: Long = -500,
     val rotationToMs: Long = 3_000,
+    // Turning: yaw over the same span as the GPS bearing comparison.
+    val yawFromMs: Long = -3_000,
+    val yawToMs: Long = 4_000,
+    /** Yaw at least this, with a matching GPS bearing change and no big hit, is a turn. */
+    val turnMinYawDeg: Double = 60.0,
+    /** A hit this hard is never written off as a turn (a spin after a side impact). */
+    val turnMaxPeakG: Double = 4.0,
+    // Rollover without an impact pulse: this much roll/pitch, and a tilt that persists.
+    val rolloverRotationDeg: Double = 150.0,
+    val rolloverTiltDeg: Double = 60.0,
     val pressureBaselineFromMs: Long = -5_000,
     val pressureBaselineToMs: Long = -500,
     val pressureSpikeToMs: Long = 3_000,

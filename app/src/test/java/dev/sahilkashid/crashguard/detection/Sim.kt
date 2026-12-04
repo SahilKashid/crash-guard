@@ -181,6 +181,34 @@ class Sim(
         }
     }
 
+    /**
+     * The car turns at constant speed: yaw about gravity at [degPerS] (positive = left), the GPS bearing
+     * follows, and the phone feels the centripetal pull sideways. [tilt] (rad/s, phone axes) adds the
+     * phone tipping in its holder at the same time; [spin] (deg/s) the phone swivelling in a cupholder
+     * on top of the car's yaw; [extra] is added linear acceleration.
+     */
+    fun turn(seconds: Double, degPerS: Double, tilt: V3 = V3.ZERO, extra: V3 = V3.ZERO, spin: Double = 0.0) {
+        val w = Math.toRadians(degPerS)
+        repeat((seconds * hz).toInt()) {
+            val up = gravity.unit()
+            val rate = up * (w + Math.toRadians(spin)) + tilt
+            if (tilt.norm > 0) {
+                val th = tilt.norm / hz
+                val u = tilt.unit()
+                val c = cos(-th); val s = sin(-th)
+                val g = gravity
+                val cross = V3(u.y * g.z - u.z * g.y, u.z * g.x - u.x * g.z, u.x * g.y - u.y * g.x)
+                gravity = g * c + cross * s + u * ((u dot g) * (1 - c))
+            }
+            bearing = ((bearing - degPerS / hz) % 360 + 360) % 360
+            val centripetal = speedKmh / 3.6 * w // toward the inside of the turn
+            step(SIDE * (-centripetal) + extra, rate)
+        }
+    }
+
+    /** The phone tips by [deg] about [axis] over [seconds] (sliding in a cupholder), car going straight. */
+    fun tip(seconds: Double, deg: Double, axis: V3) = turn(seconds, 0.0, axis.unit() * Math.toRadians(deg / seconds))
+
     fun bang(peakDbfs: Double = -0.5, low: Double = 0.5, high: Double = 0.4) {
         pendingSound = SoundFrame(0, peakDbfs, peakDbfs - 6, low, high)
     }

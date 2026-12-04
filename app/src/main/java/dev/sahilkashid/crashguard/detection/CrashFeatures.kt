@@ -17,6 +17,7 @@ data class CrashFeatures(
     val horizontalFrac: Double,
     val lateral: Double?,
     val direction: String,
+    /** Roll/pitch only: rotation about horizontal axes (rollover). Turning (yaw) is not counted. */
     val rotationDeg: Double,
     val orientationDeg: Double,
     val freeFallMs: Double,
@@ -34,6 +35,16 @@ data class CrashFeatures(
     val gatePassed: Boolean,
     val accelHz: Double,
     val gyroAvailable: Boolean,
+    /** Signed rotation about the gravity axis (turning), degrees, over the turn window. */
+    val yawDeg: Double = 0.0,
+    /** 0..1: how much this looks like an ordinary turn (yaw that matches the GPS bearing change, no big hit). */
+    val turn: Double = 0.0,
+    /** A short, sharp pulse above the sensitivity's impact floor. */
+    val genuineImpact: Boolean = true,
+    /** Rotation about horizontal axes plus a large tilt that persists. */
+    val confirmedRollover: Boolean = false,
+    /** How many independent signals back the impact (speed drop, stopped, pressure, bang, delta-v, extra hits, roll). */
+    val corroboration: Int = 0,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "trigger" to trigger, "peakG" to peakG, "deltaVKmh" to deltaVKmh, "jerkGps" to jerkGps,
@@ -44,6 +55,8 @@ data class CrashFeatures(
         "movingAfterKmh" to movingAfterKmh, "speedDropFrac" to speedDropFrac, "headingChangeDeg" to headingChangeDeg,
         "stillAfterS" to stillAfterS, "secondaryImpacts" to secondaryImpacts, "inVehicle" to inVehicle,
         "gatePassed" to gatePassed, "accelHz" to accelHz, "gyroAvailable" to gyroAvailable,
+        "yawDeg" to yawDeg, "turn" to turn, "genuineImpact" to genuineImpact,
+        "confirmedRollover" to confirmedRollover, "corroboration" to corroboration,
     )
 }
 
@@ -57,6 +70,7 @@ data class ImpactPart(
     val horizontalFrac: Double,
     val impactVector: V3,
     val gravityBefore: V3,
+    /** Roll/pitch rotation (about horizontal axes), degrees. */
     val rotationDeg: Double,
     val orientationDeg: Double,
     val freeFallMs: Double,
@@ -64,7 +78,68 @@ data class ImpactPart(
     val loudnessDbfs: Double?,
     val soundShape: Double?,
     val accelHz: Double,
+    /** Signed rotation about the gravity axis over the turn window, degrees. */
+    val yawDeg: Double = 0.0,
 )
+
+/**
+ * Gravity in phone coordinates over time, carried through rotations by the gyro from a reference
+ * estimate. Lets the detector tell a phone that tilts (gravity moves in phone axes) from a real
+ * impact, and split rotation into yaw (about gravity: turning) and roll/pitch (rollover).
+ */
+class GravityTrack(gyro: Vec3Ring, fromNs: Long, toNs: Long, refNs: Long, private val ref: V3) {
+    private val ts: LongArray
+    private val gs: Array<V3>
+    private val ws: Array<V3>
+
+    init {
+        val t = ArrayList<Long>(); val w = ArrayList<V3>()
+        gyro.forRange(fromNs, toNs) { t += gyro.time(it); w += V3(gyro.x(it).toDouble(), gyro.y(it).toDouble(), gyro.z(it).toDouble()) }
+        ts = t.toLongArray()
+        ws = w.toTypedArray()
+        val mag = ref.norm
+        val g = arrayOfNulls<V3>(ts.size)
+        if (ts.isNotEmpty()) {
+            var k0 = ts.indexOfFirst { it >= refNs }
+            if (k0 < 0) k0 = ts.size - 1
+            g[k0] = ref
+            fun turn(v: V3, om: V3, dt: Double): V3 {
+                // Body-frame rate of a fixed world vector: dv/dt = -ω × v.
+                val c = V3(om.y * v.z - om.z * v.y, om.z * v.x - om.x * v.z, om.x * v.y - om.y * v.x)
+                val n = v - c * dt
+                return if (n.norm == 0.0) v else n.unit() * mag
+            }
+            for (k in k0 + 1 until ts.size) g[k] = turn(g[k - 1]!!, ws[k], (ts[k] - ts[k - 1]).coerceIn(0L, 50 * MS) / 1e9)
+            for (k in k0 - 1 downTo 0) g[k] = turn(g[k + 1]!!, ws[k + 1] * -1.0, (ts[k + 1] - ts[k]).coerceIn(0L, 50 * MS) / 1e9)
+        }
+        gs = Array(ts.size) { g[it]!! }
+    }
+
+    val hasGyro get() = ts.isNotEmpty()
+
+    /** Gravity at [tNs] (the latest gyro step at or before it), or the reference without gyro data. */
+    fun at(tNs: Long): V3 {
+        if (ts.isEmpty()) return ref
+        var lo = 0; var hi = ts.size - 1
+        if (tNs <= ts[0]) return gs[0]
+        while (lo < hi) { val mid = (lo + hi + 1) / 2; if (ts[mid] <= tNs) lo = mid else hi = mid - 1 }
+        return gs[lo]
+    }
+
+    /** Integrated yaw (signed, about gravity) and roll/pitch (unsigned) over the range, degrees. */
+    fun split(fromNs: Long, toNs: Long): Pair<Double, Double> {
+        var yaw = 0.0; var tilt = 0.0
+        for (k in 1 until ts.size) {
+            if (ts[k] < fromNs || ts[k] > toNs) continue
+            val dt = (ts[k] - ts[k - 1]).coerceIn(0L, 50 * MS) / 1e9
+            val up = gs[k].unit()
+            val along = ws[k] dot up
+            yaw += Math.toDegrees(along * dt)
+            tilt += Math.toDegrees((ws[k] - up * along).norm * dt)
+        }
+        return yaw to tilt
+    }
+}
 
 object FeatureExtractor {
     fun mean(ring: Vec3Ring, fromNs: Long, toNs: Long): V3? {
@@ -95,20 +170,24 @@ object FeatureExtractor {
     ): ImpactPart {
         val gBefore = mean(accel, t0 + cfg.gravityBeforeFromMs * MS, t0 + cfg.gravityBeforeToMs * MS) ?: V3(0.0, 0.0, G)
         val gAfter = mean(accel, t0 + cfg.gravityAfterFromMs * MS, t0 + cfg.gravityAfterToMs * MS) ?: gBefore
-        fun lin(i: Int) = V3(accel.x(i) - gBefore.x, accel.y(i) - gBefore.y, accel.z(i) - gBefore.z)
-
-        // Rotation (rollover): degrees turned around any axis.
-        var rot = 0.0
-        var lastG = -1L
-        gyro.forRange(t0 + cfg.rotationFromMs * MS, t0 + cfg.rotationToMs * MS) {
-            val tt = gyro.time(it)
-            if (lastG >= 0) {
-                val dt = ((tt - lastG).coerceIn(0L, 50 * MS)) / 1e9
-                val w = sqrt((gyro.x(it) * gyro.x(it) + gyro.y(it) * gyro.y(it) + gyro.z(it) * gyro.z(it)).toDouble())
-                rot += Math.toDegrees(w * dt)
-            }
-            lastG = tt
+        // Gravity follows the phone's rotation (gyro), so a phone tipping in a cupholder or a car turning
+        // isn't mistaken for linear acceleration. Without a gyro it stays at the pre-impact estimate.
+        val track = GravityTrack(
+            gyro,
+            t0 + minOf(cfg.yawFromMs, cfg.rotationFromMs, cfg.gravityBeforeFromMs) * MS,
+            t0 + maxOf(cfg.yawToMs, cfg.rotationToMs, cfg.gravityAfterToMs) * MS,
+            t0 + cfg.gravityBeforeToMs * MS,
+            gBefore,
+        )
+        val trackFrom = t0 + cfg.gravityBeforeToMs * MS
+        fun lin(i: Int): V3 {
+            val g = if (accel.time(i) < trackFrom) gBefore else track.at(accel.time(i))
+            return V3(accel.x(i) - g.x, accel.y(i) - g.y, accel.z(i) - g.z)
         }
+
+        // Rotation split: yaw (about gravity) is turning; roll/pitch (about horizontal axes) is rollover.
+        val rot = track.split(t0 + cfg.rotationFromMs * MS, t0 + cfg.rotationToMs * MS).second
+        val yaw = track.split(t0 + cfg.yawFromMs * MS, t0 + cfg.yawToMs * MS).first
 
         // Barometer: rise over the pre-impact median.
         val base = pressure.valuesIn(t0 + cfg.pressureBaselineFromMs * MS, t0 + cfg.pressureBaselineToMs * MS).sorted()
@@ -131,7 +210,7 @@ object FeatureExtractor {
         if (peakIdx < 0) {
             return ImpactPart(
                 t0, 0.0, 0.0, 0.0, 0.0, 0.0, V3.ZERO, gBefore, rot, gBefore.angleDeg(gAfter), 0.0, pressureRise,
-                loudest?.peakDbfs, loudest?.let { SoundAnalyzer.crashShape(it, bgRms) }, 0.0,
+                loudest?.peakDbfs, loudest?.let { SoundAnalyzer.crashShape(it, bgRms) }, 0.0, yaw,
             )
         }
         val peakAt = accel.time(peakIdx)
@@ -205,6 +284,7 @@ object FeatureExtractor {
             loudnessDbfs = loudest?.peakDbfs,
             soundShape = loudest?.let { SoundAnalyzer.crashShape(it, bgRms) },
             accelHz = n / spanS,
+            yawDeg = yaw,
         )
     }
 }
@@ -230,7 +310,9 @@ object CrashClassifier {
         add("speedAtImpact", w.speedAtImpact, f.speedAtImpactKmh)
         add("speedDrop", w.speedDrop, f.speedDropFrac)
         add("stillAfter", w.stillAfter, f.stillAfterS)
-        add("headingChange", w.headingChange, f.headingChangeDeg)
+        // A GPS bearing change that matches the gyro's yaw is a turn, not a spin.
+        add("headingChange", w.headingChange, if (f.turn >= 0.5) null else f.headingChangeDeg)
+        if (f.turn > 0) c["turn"] = w.turn * f.turn
         add("secondaryImpacts", w.secondaryImpacts, f.secondaryImpacts.toDouble())
         add("movingAfter", w.movingAfter, f.movingAfterKmh)
         add("freeFall", w.freeFall, f.freeFallMs)

@@ -290,4 +290,151 @@ open class ScenarioTest {
         s.stopped(12.0)
         assertTrue(s.why(), s.fired.isEmpty())
     }
+    // ---- Turning: none of these may ever fire, at any sensitivity. ----
+
+    private fun forEachLevel(name: String, run: Sim.() -> Unit) {
+        for (level in Sensitivity.entries) {
+            val s = sim(level)
+            s.run()
+            assertTrue("$name on ${level.label}: ${s.why()}", s.fired.isEmpty())
+        }
+    }
+
+    /** Slow down, swing 180° in [seconds] at [kmh], drive away. */
+    private fun Sim.uTurn(kmh: Double, seconds: Double, left: Boolean = true) {
+        driveTo(45.0)
+        ramp(4.0, kmh)
+        turn(seconds, (if (left) 180.0 else -180.0) / seconds)
+        ramp(5.0, 40.0)
+        hold(15.0)
+    }
+
+    @Test
+    fun slowUTurnNeverFires() {
+        forEachLevel("U-turn 15 km/h 3 s") { uTurn(15.0, 3.0) }
+        forEachLevel("U-turn 20 km/h 4 s") { uTurn(20.0, 4.0, left = false) }
+        forEachLevel("U-turn 25 km/h 5 s") { uTurn(25.0, 5.0) }
+    }
+
+    /**
+     * The reported bug: slow down, swing round 180° in 3 s, pause to check traffic, drive off, while the
+     * phone tips and swivels in its holder and knocks the wall. v0.1.0 fired this even on Low (p≈0.85–0.87)
+     * because the yaw counted as rollover rotation and the pause as "stopped after".
+     */
+    @Test
+    fun quickUTurnWithAPauseNeverFires() {
+        for (kmh in listOf(15.0, 20.0)) for (spin in listOf(0.0, 90.0)) for (knock in listOf(2.6, 3.2)) {
+            forEachLevel("quick U-turn $kmh km/h, swivel $spin°/s, knock $knock g") {
+                driveTo(40.0)
+                ramp(3.0, kmh)
+                turn(1.0, 60.0, tilt = FORWARD * 0.8, spin = spin)
+                pulse(40.0, knock, SIDE)
+                turn(2.0, 60.0, tilt = FORWARD * -0.2)
+                ramp(2.0, 0.0); stopped(4.0)
+                ramp(5.0, 35.0); hold(15.0)
+            }
+        }
+    }
+
+    @Test
+    fun uTurnWithThePhoneSlidingInTheCupholderNeverFires() {
+        for (bump in listOf(1.5, 2.0)) forEachLevel("cupholder U-turn, $bump g bump") {
+            driveTo(45.0)
+            ramp(4.0, 20.0)
+            turn(1.0, 45.0)
+            // The phone tips 35° sideways while the car keeps turning, then knocks the cupholder wall.
+            turn(0.5, 45.0, tilt = FORWARD * Math.toRadians(70.0))
+            pulse(40.0, bump, SIDE)
+            turn(1.0, 45.0)
+            turn(0.5, 45.0, tilt = FORWARD * Math.toRadians(-40.0))
+            pulse(30.0, bump * 0.8, BACKWARD)
+            turn(1.0, 45.0)
+            ramp(5.0, 40.0)
+            hold(15.0)
+        }
+    }
+
+    @Test
+    fun uTurnThenStoppingAtTheKerbNeverFires() {
+        forEachLevel("U-turn then park") {
+            driveTo(45.0)
+            ramp(4.0, 18.0)
+            turn(1.5, 60.0, tilt = SIDE * Math.toRadians(30.0))
+            pulse(40.0, 2.0, SIDE)
+            turn(1.5, 60.0)
+            ramp(3.0, 0.0)
+            stopped(20.0)
+        }
+    }
+
+    @Test
+    fun threePointTurnNeverFires() {
+        forEachLevel("three-point turn") {
+            driveTo(30.0)
+            ramp(4.0, 8.0)
+            turn(3.0, 30.0)               // nose left across the road
+            ramp(1.0, 0.0); pulse(40.0, 1.5, FORWARD); stopped(1.5)
+            speedKmh = 5.0; bearing = (bearing + 180) % 360 // reversing: GPS bearing is the travel direction
+            turn(3.0, -30.0)              // back and round
+            ramp(1.0, 0.0); pulse(40.0, 1.5, BACKWARD); stopped(1.5)
+            speedKmh = 6.0; bearing = (bearing + 180) % 360
+            turn(3.0, 30.0)               // forward and out
+            ramp(6.0, 35.0)
+            hold(15.0)
+        }
+    }
+
+    @Test
+    fun roundaboutNeverFires() {
+        forEachLevel("roundabout") {
+            driveTo(50.0)
+            ramp(4.0, 25.0)
+            turn(1.5, -25.0)              // bear right onto the ring
+            turn(9.0, 30.0)               // 270° round
+            pulse(30.0, 1.8, SIDE)        // the phone shifts in its holder
+            turn(1.5, -25.0)              // and off
+            ramp(5.0, 50.0)
+            hold(15.0)
+        }
+    }
+
+    @Test
+    fun sharpTurnThenStopNeverFires() {
+        forEachLevel("sharp turn then stop") {
+            driveTo(40.0)
+            ramp(3.0, 20.0)
+            turn(2.0, 45.0, tilt = FORWARD * Math.toRadians(20.0))
+            pulse(40.0, 2.0, SIDE)
+            ramp(3.0, 0.0)
+            stopped(20.0)
+        }
+    }
+
+    @Test
+    fun aRealSideImpactDuringATurnStillFires() {
+        val s = sim(Sensitivity.LOW)
+        s.driveTo(40.0)
+        s.ramp(3.0, 25.0)
+        s.turn(1.5, 40.0)
+        s.pulse(100.0, 8.0, SIDE)
+        s.rotate(0.8, 120.0, UP)          // the car spins
+        s.speedKmh = 5.0; s.hold(1.0)
+        s.stopped(12.0)
+        assertEquals(s.why(), 1, s.fired.size)
+    }
+
+    @Test
+    fun yawIsNotRollover() {
+        val s = sim(Sensitivity.HIGH)
+        s.driveTo(45.0)
+        s.ramp(4.0, 20.0)
+        s.pulse(60.0, 2.6, SIDE)          // opens a candidate on the way in
+        s.turn(4.0, 45.0)
+        s.ramp(5.0, 40.0)
+        s.hold(15.0)
+        val f = s.results.first().features
+        assertTrue(s.why(), f.rotationDeg < 30)
+        assertTrue(s.why(), kotlin.math.abs(f.yawDeg) > 90)
+        assertTrue(s.fired.isEmpty())
+    }
 }
