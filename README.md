@@ -9,7 +9,8 @@ Car crash detection for Android, built for the Samsung Galaxy S26 (Android 16). 
 The design is original and based on publicly described principles of phone crash detection: multi-sensor fusion, a context gate and a scored classifier. No vendor code or models are used.
 
 1. **Sensors, batched in the sensor hub.** Driving mode watches the raw accelerometer (200 Hz), gyroscope (100 Hz) and barometer (25 Hz), batched by the sensor hub so the main CPU can sleep. On a possible hit it switches to the fastest rate (see *Battery design* below). It keeps several seconds in ring buffers. It also reads location at an adaptive interval (Fused Location when Play services is present, otherwise raw GPS), Activity Recognition's in-vehicle state, and, optionally, the microphone (off by default). From the mic it keeps only loudness and band-energy numbers, never audio. If a sensor is missing, its features count as unknown and add nothing to the score.
-2. **Trigger.** A linear-acceleration spike of at least 2.5 g, or fast rotation (about 150° within a second), opens a *candidate*.
+2. **Trigger.** A linear-acceleration spike of at least 2.5 g, or fast **roll/pitch** (about 150° within a second), opens a *candidate*. Turning (yaw, rotation about gravity) never opens one.
+   - **Gravity follows the phone.** Around a candidate the gyro carries the gravity direction through every rotation. A phone tipping or sliding in a cupholder isn't read as linear acceleration, and rotation splits into **yaw** (the car turning) and **roll/pitch** (rollover).
 3. **Features** are computed over windows from 1.5 s before the trigger to 3 s after it:
 
    | Feature | What it captures |
@@ -18,7 +19,8 @@ The design is original and based on publicly described principles of phone crash
    | Delta-v | Linear acceleration integrated over the pulse, i.e. the velocity change. |
    | Horizontal fraction | Crashes push sideways or lengthways. Potholes and speed bumps are vertical. |
    | Lateralness / direction | Impact direction against the car's long axis. Crash Guard learns that axis while you speed up and brake, so it can label a hit front, rear or side. |
-   | Rotation, orientation change | Rollover: degrees turned (gyro) and how far the phone ended up tilted. |
+   | Rotation (roll/pitch only), orientation change | Rollover: degrees rolled or pitched (gyro, yaw excluded) and how far the phone ended up tilted. |
+   | Yaw, turn match | Degrees turned about gravity. When the GPS bearing change agrees with it, and the hit was under 4 g with little roll, it's an ordinary turn. That counts against a crash, and the heading change then adds nothing. |
    | Barometer rise | A cabin pressure spike from airbag deployment or crushed bodywork. The S26 has a barometer. |
    | Loudness, sound shape | A sharp bang well above the background, with crash-like low thump or high glass energy (FFT). |
    | Speed at impact, speed drop, heading change | From GPS / Fused Location before and after the impact, including spinning. |
@@ -27,14 +29,18 @@ The design is original and based on publicly described principles of phone crash
    | **Guards:** free fall before the hit, still driving afterwards | Strong negative weights: a dropped or tossed phone, or a bump the car drove through. |
 
 4. **Context gate.** A candidate can only fire if Activity Recognition says you're in a vehicle, or you've driven at 15 km/h or more within the last minute. This covers being stopped at a light.
-5. **Score.** A logistic model: `p = sigmoid(bias + Σ weight × ramp(feature))`. The weights are hand-tuned, and every weight, ramp, window and threshold is in `detection/DetectionConfig.kt`. The alert fires if `p` reaches the **Sensitivity** setting: Low 85 %, Normal 70 %, High 50 %.
-6. **Decision timing.** The verdict comes once the car has stayed stopped for 5 s, as soon as it is clearly driving on (20 km/h or more), or at most 15 s after the trigger.
+5. **Genuine impact required.** Before any score counts, the hit must be a short, sharp pulse: peak at least **3 g on Low** or **2.5 g on Normal and High**, with a minimum jerk (80 / 60 / 50 g/s). The only exception is a **confirmed rollover**: at least 150° of roll/pitch and a tilt of 60° or more that is still there at decision time.
+6. **Corroboration.** Independent signals must back the impact: a speed drop of half or more, being stopped 2 s or more, a pressure rise, a crash-like bang, delta-v of 8 km/h or more, further hits, or 90° of roll/pitch. **Low needs two**, Normal and High one.
+7. **Score.** A logistic model: `p = sigmoid(bias + Σ weight × ramp(feature))`. The weights are hand-tuned, and every weight, ramp, window and threshold is in `detection/DetectionConfig.kt`. The alert fires if `p` reaches the **Sensitivity** setting: Low 85 %, Normal 70 %, High 50 %. Speed at impact is the last fix before the trigger, not the fastest of the last few seconds, so slowing for a turn doesn't look like a crash-sized speed drop.
+8. **Decision timing.** The verdict comes once the car has stayed stopped for 5 s, as soon as it is clearly driving on (20 km/h or more), or at most 15 s after the trigger.
 
 Every candidate, fired or not, is saved on the phone with all its features and each term's contribution to the score. The **Events** screen shows them (tap a card for the full breakdown), and **Export** shares the log as JSON for tuning. Up to 300 events are kept, and nothing leaves the phone unless you share it.
 
 ### Scenarios covered by tests (synthetic traces)
 
-These fire: frontal crash at 40 and 50 km/h (with or without mic, and with accelerometer only), rear impact, rollover, side impact while stopped at a light, severe impact at 18 km/h, crash in a tunnel with no GPS after impact, and a phone thrown off its mount.
+These fire: frontal crash at 40 and 50 km/h (with or without mic, and with accelerometer only), rear impact, rollover, side impact while stopped at a light, a side impact in the middle of a turn (on Low), severe impact at 18 km/h, crash in a tunnel with no GPS after impact, and a phone thrown off its mount.
+
+These never fire, on Low, Normal or High: a slow U-turn (15–25 km/h, 180° in 3–5 s), a **quick U-turn with a pause to check traffic while the phone tips, swivels and knocks its holder at 2.6–3.2 g** (the v0.1.0 false alarm, which fired even on Low), a U-turn with the phone sliding in the cupholder and 1.5–2 g bumps, a U-turn then parking at the kerb, a three-point turn, a roundabout, and a sharp turn then stopping.
 
 These don't fire: mild bump at 15 km/h, phone dropped while parked, phone dropped in a parked car, phone dropped while driving, phone tossed on the seat, pothole, speed bump followed by stopping at a signal, hard braking (doesn't even open a candidate), impact followed by driving on, slowing gradually long after an impact, and anything more than a minute after the last drive.
 
@@ -50,7 +56,7 @@ The goal: as little battery as possible without weakening detection.
 - **Adaptive location.** 1 s during a burst, 2 s when speed is changing or stopped, 5 s at steady cruise. Paused entirely when Activity Recognition says STILL for 2 min *and* speed is ~0 *and* the accelerometer shows no motion. The passive provider (other apps' fixes) is always used for free.
 - **Mic off by default.** If you turn it on, it records loudness continuously, because the bang happens at the moment of impact and can't be captured afterwards.
 - **No polling.** A 1 s timer runs only during a burst. The UI stops collecting state when the app is in the background.
-- **Auto trip detection** uses Activity Recognition and passive location, which cost almost nothing while you're not driving.
+- **Auto trip detection** uses Activity Recognition, passive location and the step detector, which cost almost nothing while you're not driving. A short GPS speed check runs only on a vehicle hint.
 
 **Expected drain (estimates, not measured on the S26).** These come from public component figures, not a power meter. The real numbers depend on the phone, signal and screen.
 
@@ -60,7 +66,7 @@ The goal: as little battery as possible without weakening detection.
 | Sensor samples handled | ~1,000/s | ~325/s (burst only on a candidate) |
 | GPS fixes at cruise | 60/min | 12/min |
 | Rough drain while driving | ~8–12 %/hour | ~3–6 %/hour, mostly GPS |
-| Not driving, auto trip on | negligible (AR transitions) | well under 1 %/hour (AR updates, passive location; the trip watcher adds about nothing) |
+| Not driving, auto trip on | negligible (AR transitions) | well under 1 %/hour (AR updates, passive location, step detector; the trip watcher adds about nothing). Each GPS speed check costs up to 3 min of GPS. |
 
 Settings › Battery shows the live mode (sensor hub batching, or CPU kept awake), the watch rates and the location tier.
 
@@ -77,27 +83,46 @@ Settings › Battery shows the live mode (sensor hub batching, or CPU kept awake
 
 **Start (aim: under a minute).** Any of these:
 
-- your **car Bluetooth** connects (pick it under Settings › Car Bluetooth; needs *Nearby devices*). Instant.
+- your **car Bluetooth** connects. Pick it under Settings › Car Bluetooth (needs *Nearby devices*). Only that device counts: earbuds and watches never do. Instant.
 - **Android Auto / car mode** turns on. Instant.
-- Activity Recognition **IN_VEHICLE**: an enter transition, confidence ≥ 75, or ≥ 50 twice within 150 s. Usually 30–60 s.
-- **sustained speed** ≥ 22 km/h for 30 s from low-power location. A weak vehicle hint (or speed ≥ 12 km/h) starts a 3-minute balanced-power location probe every 10 s. If a bicycle was seen in the last 3 min, the bar is 35 km/h. Walking and cycling rarely start a trip; buses and trains can, which is allowed.
+- **GPS confirms vehicle travel.** Only fixes accurate to ±20 m count, and a fix's own speed counts only when its speed accuracy is good. Over the last 30 s:
+  - the **median** speed is at least 22 km/h,
+  - the straight-line distance covered is at least 200 m,
+  - and that distance matches the speed.
+
+  A single 30 km/h jitter spike can't move a median, and GPS wandering round one spot covers no ground. If a bicycle was seen in the last 3 min, the bar is 35 km/h.
+- **Activity Recognition plus GPS.** Activity Recognition never starts a trip on its own. It must be sure (IN_VEHICLE at 85 % or more, or IN_VEHICLE in consecutive updates spanning a minute) *and* GPS must show at least 15 km/h over 120 m.
+
+**Walking veto.** If Activity Recognition said walking, on foot or running in the last 2 min, or the phone's **step detector** counted steps in the last minute, only a sustained 30 km/h can start a trip. Car Bluetooth and car mode are exempt. Every held-back start goes in the trip log with its reason (for example *steps in the last minute · 24 km/h median, need 30 km/h*).
+
+A vehicle hint (Activity Recognition ≥ 30 %, or speed ≥ 12 km/h) turns on a **GPS speed check**: high accuracy every 5 s, for up to 3 min, ending as soon as a trip starts. After one check, weak hints wait 5 min before the next. In tests, a real car start begins Driving mode about 40 s after pulling away. A bus starts once it's moving and you've stopped walking, which is allowed.
 
 **Stop.** Never during a candidate, alert or call chain; it waits until they end. Otherwise any of:
 
-- IN_VEHICLE **exit** followed by walking, or 2 min with no driving (ignored while the car Bluetooth is connected).
+- **steps** after the vehicle stopped, and no movement for 60 s.
+- IN_VEHICLE **exit** followed by walking, or 2 min with no driving.
 - **walking** (confidence ≥ 70) and no movement for 90 s.
-- car Bluetooth **disconnects** and no movement for 60 s.
-- **stationary for 4 min** (10 min while the car Bluetooth is still connected, or after a manual start that never moved).
+- **still**: Activity Recognition says still since the stop, with no in-vehicle reading at all since, and no movement for 2 min. This applies whether GPS is paused or not.
+- car Bluetooth **disconnects** and no movement for 45 s.
+- **stationary for 4 min**. This becomes 10 min while the car Bluetooth is connected, or after a manual start that never moved and has no other signal.
 
-Red lights and traffic don't stop it: crawling counts as moving, and being in a vehicle resets the clock. A notification says *Trip ended. Driving mode off*. If you stop Driving mode yourself during a trip, auto-start waits until that trip ends.
+The first five are ignored while the car Bluetooth is connected.
+
+Red lights and traffic don't stop it:
+- Crawling counts as moving, but only on accurate fixes (±20 m). Indoor GPS that wanders at 3–10 km/h isn't crawling.
+- Any in-vehicle reading from Activity Recognition resets the clock, and blocks the still rule.
+
+A saved "car connected" is checked against Android when the app starts, when the trip watcher starts, every 5 min in Driving mode, and when you change the car. A missed disconnect can't keep Driving mode on. Each stop's reason goes in the trip log.
+
+**Notifications.** When Driving mode turns off, its notification simply disappears. There is no *Trip ended* note. The only notification left is the trip watcher's silent one. If you stop Driving mode yourself during a trip, auto-start waits until that trip ends.
 
 If you stop Driving mode yourself while you aren't travelling (trying it at home, say), auto-start isn't paused at all. A pause never lasts more than 2 hours.
 
 ### Trip watcher
 
-**Settings › Trip watcher** (on by default with auto trip detection) runs a tiny foreground service with a silent *Watching for trips* notification. It uses no sensors, no location, no wake lock and no timers. It exists so the phone treats Crash Guard as active: Samsung can otherwise put a closed app to sleep and stop delivering its Activity Recognition, Bluetooth and location broadcasts. It also re-registers those signals when it starts, and listens for car mode, which only reaches running apps. It starts again after a reboot and an app update, stays on when you swipe the app away, and Android restarts it if it's killed. When a trip starts it asks for full Driving mode as usual.
+**Settings › Trip watcher** (on by default with auto trip detection) runs a tiny foreground service with a silent *Watching for trips* notification. It uses no location, no wake lock and no timers. Its only sensor is the hardware **step detector**: a non-wake-up sensor on the sensor hub, batched, which never wakes the phone. It needs the *Physical activity* permission that trip detection already uses. It exists so the phone treats Crash Guard as active: Samsung can otherwise put a closed app to sleep and stop delivering its Activity Recognition, Bluetooth and location broadcasts. It also re-registers those signals when it starts, and listens for car mode, which only reaches running apps. It starts again after a reboot and an app update, stays on when you swipe the app away, and Android restarts it if it's killed. When a trip starts it asks for full Driving mode as usual.
 
-Battery cost: close to zero. A foreground service that does no work doesn't wake the CPU; the cost is the app staying in memory (tens of MB of RAM). Turn it off if you'd rather not see the notification; detection then depends on Samsung delivering broadcasts to a closed app.
+Battery cost: close to zero. A foreground service that does no work doesn't wake the CPU. The step detector draws a fraction of a milliamp on the hub, and its steps wait in the FIFO until the phone wakes for something else. The cost is the app staying in memory (tens of MB of RAM). Turn it off if you'd rather not see the notification; detection then depends on Samsung delivering broadcasts to a closed app.
 
 ### When a background start is blocked
 
@@ -109,7 +134,10 @@ Android limits starting Driving mode from the background. Crash Guard asks norma
 - **Settings › Detector status** shows whether trip detection is registered and when, the last signal and when it came, anything missing (permissions, unrestricted battery) and whether the trip watcher runs.
 - Trip detection re-registers when the app opens, at every app start (at most hourly), on boot, after an update, when the trip watcher starts, and every 6 hours from an inexact alarm.
 
-Caveats: the probe and passive location need *Location · all the time* and Play services. Starting from the background needs **Unrestricted battery**. A jam stopped dead for over 4 minutes with no car Bluetooth and no vehicle signal from Activity Recognition can end the trip; it restarts once you move.
+Caveats:
+- The speed check and passive location need *Location · all the time* and Play services. Starting from the background needs **Unrestricted battery**.
+- Without the trip watcher there are no steps while idle, so the walking veto relies on Activity Recognition.
+- A jam stopped dead for over 4 minutes with no car Bluetooth and no vehicle signal from Activity Recognition can end the trip. So can a red light over 2 minutes where Activity Recognition reports pure *still* with no in-vehicle reading at all. Either way the trip restarts once you move.
 
 ### Honest comparison with Pixel and iPhone crash detection
 

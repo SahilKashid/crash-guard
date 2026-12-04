@@ -107,9 +107,24 @@ class DrivingService : Service(), LocationListener {
     private var lastMotionCheckNs = 0L
     private var lastTripSpeedMs = 0L
     private var lastTripMoving: Boolean? = null
+    private var lastAccuracyM: Float? = null
+    private var lastSpeedAccKmh: Double? = null
     private var carModeReceiver: BroadcastReceiver? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private var tickCount = 0
+
+    /** Keeps the trip-end rules ticking when GPS is paused and nothing else arrives; re-checks the car link now and then. */
+    private val tripTick = object : Runnable {
+        override fun run() {
+            val app = applicationContext
+            val check = ++tickCount % 10 == 0
+            bg { TripCoordinator.send(app, TripEvent.Tick(System.currentTimeMillis())) }
+            if (check) scope.launch { CarLink.verify(app, CrashGuardApp.instance.settings.current().carBtAddress, "driving mode") }
+            handler.postDelayed(this, TRIP_TICK_MS)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -193,6 +208,8 @@ class DrivingService : Service(), LocationListener {
         AutoStart.register(this, "driving mode") // Activity Recognition context for the detector's gate, when allowed
         handler.post { evaluateLocation() }
         registerCarMode()
+        StepWatch.start(this, StepWatch.Owner.DRIVING)
+        handler.postDelayed(tripTick, TRIP_TICK_MS)
 
         scope.launch {
             CrashGuardApp.instance.settings.settings.collect { s ->
@@ -414,6 +431,8 @@ class DrivingService : Service(), LocationListener {
         LocationCache.update(location)
         if (!location.hasSpeed()) return
         val kmh = location.speed * 3.6
+        lastAccuracyM = if (location.hasAccuracy()) location.accuracy else null
+        lastSpeedAccKmh = if (location.hasSpeedAccuracy()) location.speedAccuracyMetersPerSecond * 3.6 else null
         _speedKmh.value = kmh
         recentKmh.addLast(kmh)
         while (recentKmh.size > 2) recentKmh.removeFirst()
@@ -429,7 +448,9 @@ class DrivingService : Service(), LocationListener {
         if (now - lastTripSpeedMs < 5_000 && moving == lastTripMoving) return
         lastTripSpeedMs = now
         lastTripMoving = moving
-        bg { TripCoordinator.send(this, TripEvent.Speed(now, kmh)) }
+        val acc = lastAccuracyM
+        val sAcc = lastSpeedAccKmh
+        bg { TripCoordinator.send(this, TripEvent.Speed(now, kmh, acc, sAcc)) }
     }
 
     override fun onProviderDisabled(provider: String) = Unit
@@ -493,6 +514,12 @@ class DrivingService : Service(), LocationListener {
     }
 
     override fun onDestroy() {
+        // Driving mode's notification simply goes away. No "trip ended" note replaces it.
+        try { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        Notifications.cancel(this, Notifications.ID_DRIVING)
+        Notifications.cancel(this, Notifications.ID_TRIP_END)
+        Notifications.cancel(this, Notifications.ID_TRIP_TAP)
+        StepWatch.stop(this, StepWatch.Owner.DRIVING)
         scope.cancel()
         stopSound()
         try { sm.unregisterListener(watchListener) } catch (_: Exception) {}
@@ -532,6 +559,7 @@ class DrivingService : Service(), LocationListener {
     }
 
     companion object {
+        private const val TRIP_TICK_MS = 30_000L
         const val ACTION_STOP = "dev.sahilkashid.crashguard.STOP_DRIVING"
         const val EXTRA_AUTO = "auto"
         const val EXTRA_ATTEMPT = "attempt"

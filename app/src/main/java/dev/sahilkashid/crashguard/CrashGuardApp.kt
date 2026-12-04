@@ -8,6 +8,7 @@ import dev.sahilkashid.crashguard.trip.TripCoordinator
 import dev.sahilkashid.crashguard.trip.TripEvent
 import dev.sahilkashid.crashguard.trip.TripLog
 import dev.sahilkashid.crashguard.driving.AutoStart
+import dev.sahilkashid.crashguard.driving.CarLink
 import dev.sahilkashid.crashguard.driving.TripWatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,11 +29,15 @@ class CrashGuardApp : Application() {
         settings = SettingsRepository(this)
         events = EventLog(File(filesDir, "events.jsonl"))
         Notifications.ensureChannels(this)
+        // v0.1.0 left a "Trip ended" note behind; nothing posts it any more.
+        Notifications.cancel(this, Notifications.ID_TRIP_END)
         // Keep trip detection's copy of the setting in step with Settings (e.g. after Reset or a restore).
         val app = this
         CoroutineScope(Dispatchers.Default).launch {
             var first = true
-            settings.settings.distinctUntilChanged { a, b -> a.autoStart == b.autoStart && a.tripWatcher == b.tripWatcher }.collect { s ->
+            settings.settings.distinctUntilChanged { a, b ->
+                a.autoStart == b.autoStart && a.tripWatcher == b.tripWatcher && a.carBtAddress == b.carBtAddress
+            }.collect { s ->
                 val on = s.autoStart
                 if (TripCoordinator.current(app).autoTrip != on) TripCoordinator.send(app, TripEvent.AutoTrip(System.currentTimeMillis(), on))
                 // Every process start: make sure the registrations exist (Play services or the phone may have
@@ -41,6 +46,8 @@ class CrashGuardApp : Application() {
                     AutoStart.register(app, if (first) "app start" else "setting")
                 }
                 TripWatcher.sync(app, s, if (first) "app start" else "setting")
+                // A saved "car connected" from before a restart, or for a car no longer picked, is re-checked.
+                CarLink.verify(app, s.carBtAddress, if (first) "app start" else "car changed")
                 first = false
             }
         }

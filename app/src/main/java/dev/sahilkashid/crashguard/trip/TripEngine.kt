@@ -11,7 +11,19 @@ sealed interface TripEvent {
     data class ArEnter(override val atMs: Long) : TripEvent
     data class ArExit(override val atMs: Long) : TripEvent
     data class ArActivity(override val atMs: Long, val type: Activity, val confidence: Int) : TripEvent
-    data class Speed(override val atMs: Long, val kmh: Double) : TripEvent
+    /**
+     * A location fix's speed. [accuracyM] and [speedAccKmh] say how much to trust it (null = unknown).
+     * [window] is the verified recent travel from accurate fixes, when there is one (idle fixes only).
+     */
+    data class Speed(
+        override val atMs: Long,
+        val kmh: Double,
+        val accuracyM: Float? = null,
+        val speedAccKmh: Double? = null,
+        val window: SpeedWindow? = null,
+    ) : TripEvent
+    /** The step detector counted [count] steps, the last at [atMs]. */
+    data class Steps(override val atMs: Long, val count: Int) : TripEvent
     data class CarBluetooth(override val atMs: Long, val connected: Boolean) : TripEvent
     data class CarMode(override val atMs: Long, val on: Boolean) : TripEvent
     data class ManualStart(override val atMs: Long) : TripEvent
@@ -30,20 +42,48 @@ sealed interface TripAction {
 
 /** Every trip-detection threshold in one place. */
 data class TripConfig(
-    // Start.
-    val startArConfidence: Int = 75,
+    // Start. Activity Recognition alone never starts a trip: it must be strong AND agree with GPS speed.
+    val startArConfidence: Int = 85,
     val pairArConfidence: Int = 50,
+    /** Or IN_VEHICLE in consecutive updates spanning this long. */
+    val arSustainMs: Long = 60_000,
+    /** Max gap between two updates of one sustained run. */
+    val arRunGapMs: Long = 75_000,
+    /** How long a strong AR reading waits for the speed to agree. */
+    val arFreshMs: Long = 120_000,
+    /** Speed that, with strong AR, confirms a vehicle. */
+    val arSpeedKmh: Double = 15.0,
+    val arSpeedDistanceM: Double = 120.0,
+    val arSpeedSpanMs: Long = 20_000,
     val pairWindowMs: Long = 150_000,
     val probeArConfidence: Int = 30,
     val probeSpeedKmh: Double = 12.0,
     val probeMs: Long = 180_000,
+    val probeCooldownMs: Long = 300_000,
     val startSpeedKmh: Double = 22.0,
     val bikeStartSpeedKmh: Double = 35.0,
     val startSpeedForMs: Long = 30_000,
     val startSpeedMaxGapMs: Long = 25_000,
+    /** The speed window must also cover this much ground. */
+    val startDistanceM: Double = 200.0,
+    /** Straight-line distance at least this share of median speed × time (allows for bends). */
+    val distanceConsistency: Double = 0.6,
+    /** A speed window older than this no longer counts. */
+    val windowFreshMs: Long = 45_000,
+    /** Walking, on foot or running seen this recently (any confidence at or above [footConfidence]), or steps… */
+    val footRecentMs: Long = 120_000,
+    val footConfidence: Int = 50,
+    val stepsRecentMs: Long = 60_000,
+    /** …and only a sustained speed this fast can start a trip. */
+    val footVetoKmh: Double = 30.0,
+    /** A step batch smaller than this is a shuffle, not walking. */
+    val minSteps: Int = 6,
     val bikeConfidence: Int = 60,
     val bikeLookbackMs: Long = 180_000,
-    // Evidence of travel.
+    // Evidence of travel. Fixes worse than these say nothing (indoor GPS wanders at 3–10 km/h).
+    val crawlMaxAccuracyM: Float = 20f,
+    val movingMaxAccuracyM: Float = 50f,
+    val crawlMaxSpeedAccKmh: Double = 4.0,
     val movingKmh: Double = 10.0,
     /** Crawling in a jam still counts as travel, unless Activity Recognition says we're on foot. */
     val crawlKmh: Double = 3.0,
@@ -56,7 +96,14 @@ data class TripConfig(
     val exitConfirmMs: Long = 120_000,
     val walkConfidence: Int = 70,
     val walkStopMs: Long = 90_000,
-    val unlinkStopMs: Long = 60_000,
+    /** Steps after the vehicle stopped: you got out. */
+    val stepsStopMs: Long = 60_000,
+    /** AR says still (or walking) since the stop, and nothing hints at a vehicle: you're home. */
+    val stillConfidence: Int = 60,
+    val stillStopMs: Long = 120_000,
+    /** An IN_VEHICLE reading this strong after the stop (engine idling at a light) blocks the still rule. */
+    val vehicleSeenConfidence: Int = 25,
+    val unlinkStopMs: Long = 45_000,
     /** A manual stop never blocks auto-start for longer than this, whatever the evidence says. */
     val maxSnoozeMs: Long = 2 * 60 * 60_000L,
 )
@@ -82,11 +129,36 @@ data class TripState(
     val runStartMs: Long = -1,
     val runLastMs: Long = -1,
     val probeUntilMs: Long = -1,
+    /** When the last speed check started. */
+    val probeAtMs: Long = -1,
+    val stepsAtMs: Long = -1,
+    /** Last walking/on foot/running reading at [TripConfig.footConfidence] or more (start veto). */
+    val footAtMs: Long = -1,
+    val stillAtMs: Long = -1,
+    /** Last IN_VEHICLE reading at [TripConfig.vehicleSeenConfidence] or more. */
+    val vehicleSeenAtMs: Long = -1,
+    /** Last IN_VEHICLE reading at [TripConfig.startArConfidence] or more. */
+    val arStrongAtMs: Long = -1,
+    /** Consecutive IN_VEHICLE updates (≥ [TripConfig.pairArConfidence]): first and last. */
+    val arRunStartMs: Long = -1,
+    val arRunLastMs: Long = -1,
+    /** The latest verified [SpeedWindow], flattened. */
+    val windowAtMs: Long = -1,
+    val windowKmh: Double = 0.0,
+    val windowM: Double = 0.0,
+    val windowSpanMs: Long = 0,
 ) {
     val carLinked: Boolean get() = carBt || carMode
 }
 
-data class TripDecision(val state: TripState, val actions: List<TripAction>)
+/** [note]: why a possible start was held back, for the trip log. */
+data class TripDecision(val state: TripState, val actions: List<TripAction>, val note: String? = null)
+
+/**
+ * Travel over the last ~30 s from accurate fixes only: the median speed (one spike can't move it)
+ * and the straight-line distance covered (GPS wandering round a spot covers none).
+ */
+data class SpeedWindow(val medianKmh: Double, val distanceM: Double, val spanMs: Long, val fixes: Int)
 
 /**
  * Trip start/stop policy. Pure: state in, state and actions out.
@@ -102,6 +174,7 @@ object TripEngine {
         val at = e.atMs
         var s = observe(s0, e, c)
         val actions = mutableListOf<TripAction>()
+        var note: String? = null
 
         if (e is TripEvent.AutoTrip && !e.on && s0.probeUntilMs >= 0) {
             actions += TripAction.Probe(false)
@@ -116,15 +189,17 @@ object TripEngine {
             }
         } else {
             if (s.snoozed && snoozeOver(s, at, c)) s = s.copy(snoozed = false, snoozeAtMs = -1)
-            val start = if (s.snoozed) null else startReason(s, s0, e, c)
+            val (start, why) = if (s.snoozed) null to null else startReason(s, e, c)
+            note = why
             if (start != null) {
                 s = s.copy(
                     driving = true, auto = true, startedAtMs = at, movedSinceStart = true, lastMovingMs = at,
                     exitAtMs = -1, walkAtMs = -1, unlinkAtMs = -1, runStartMs = -1, runLastMs = -1,
+                    stepsAtMs = -1, stillAtMs = -1,
                 )
                 actions += TripAction.Start(start)
-            } else if (!s.snoozed && wantsProbe(e, c) && (s.probeUntilMs < 0 || at > s.probeUntilMs)) {
-                s = s.copy(probeUntilMs = at + c.probeMs)
+            } else if (!s.snoozed && wantsProbe(e, c) && (s.probeUntilMs < 0 || at > s.probeUntilMs) && probeAllowed(s, e, c)) {
+                s = s.copy(probeUntilMs = at + c.probeMs, probeAtMs = at)
                 actions += TripAction.Probe(true)
             }
         }
@@ -132,41 +207,49 @@ object TripEngine {
             s = s.copy(probeUntilMs = -1)
             actions += TripAction.Probe(false)
         }
-        return TripDecision(s, actions)
+        return TripDecision(s, actions, note)
     }
 
     /** Folds the event into the evidence. */
     private fun observe(s: TripState, e: TripEvent, c: TripConfig): TripState = when (e) {
         is TripEvent.AutoTrip -> if (e.on) s.copy(autoTrip = true) else s.copy(autoTrip = false, snoozed = false, snoozeAtMs = -1)
-        is TripEvent.ArEnter -> s.copy(exitAtMs = -1, lastMovingMs = e.atMs).moved()
-        is TripEvent.ArExit -> s.copy(exitAtMs = e.atMs)
+        // A transition into a vehicle is one more vehicle reading (Play services' own threshold), not a start.
+        is TripEvent.ArEnter -> arVehicle(s.copy(exitAtMs = -1, lastMovingMs = e.atMs).moved(), e.atMs, c.movingArConfidence, c)
+        is TripEvent.ArExit -> s.copy(exitAtMs = e.atMs, arRunStartMs = -1, arRunLastMs = -1)
         is TripEvent.ArActivity -> when (e.type) {
             Activity.IN_VEHICLE -> {
                 var n = s
                 if (e.confidence >= c.movingArConfidence) n = n.copy(lastMovingMs = e.atMs).moved()
                 if (e.confidence >= c.pairArConfidence) n = n.copy(vehicleHintAtMs = e.atMs)
-                n
+                arVehicle(n, e.atMs, e.confidence, c)
             }
-            Activity.ON_BICYCLE -> if (e.confidence >= c.bikeConfidence) s.copy(bikeAtMs = e.atMs) else s
+            Activity.ON_BICYCLE -> brokenRun(if (e.confidence >= c.bikeConfidence) s.copy(bikeAtMs = e.atMs) else s)
             Activity.WALKING, Activity.ON_FOOT, Activity.RUNNING ->
-                if (e.confidence >= c.walkConfidence) s.copy(walkAtMs = e.atMs) else s
+                brokenRun(
+                    s.copy(
+                        footAtMs = if (e.confidence >= c.footConfidence) e.atMs else s.footAtMs,
+                        walkAtMs = if (e.confidence >= c.walkConfidence) e.atMs else s.walkAtMs,
+                    ),
+                )
+            Activity.STILL -> brokenRun(if (e.confidence >= c.stillConfidence) s.copy(stillAtMs = e.atMs) else s)
             else -> s
         }
         is TripEvent.Speed -> {
             var n = s
-            val onFoot = s.walkAtMs >= 0 && e.atMs - s.walkAtMs <= c.walkRecentMs
-            if (e.kmh >= c.movingKmh || (e.kmh >= c.crawlKmh && !onFoot)) n = n.copy(lastMovingMs = e.atMs)
-            if (e.kmh >= c.movingKmh) n = n.moved()
-            val bike = s.bikeAtMs >= 0 && e.atMs - s.bikeAtMs <= c.bikeLookbackMs
-            val threshold = if (bike) c.bikeStartSpeedKmh else c.startSpeedKmh
-            n = if (e.kmh >= threshold) {
-                val fresh = n.runStartMs < 0 || e.atMs - n.runLastMs > c.startSpeedMaxGapMs
-                n.copy(runStartMs = if (fresh) e.atMs else n.runStartMs, runLastMs = e.atMs)
-            } else {
-                n.copy(runStartMs = -1, runLastMs = -1)
-            }
+            // Crawling counts as travel, unless you're on foot: AR says walking, or steps.
+            val onFoot = (s.walkAtMs >= 0 && e.atMs - s.walkAtMs <= c.walkRecentMs) ||
+                (s.stepsAtMs >= 0 && e.atMs - s.stepsAtMs <= c.stepsRecentMs)
+            val goodForCrawl = (e.accuracyM == null || e.accuracyM <= c.crawlMaxAccuracyM) &&
+                (e.speedAccKmh == null || e.speedAccKmh <= c.crawlMaxSpeedAccKmh)
+            val goodForMoving = (e.accuracyM == null || e.accuracyM <= c.movingMaxAccuracyM) &&
+                (e.speedAccKmh == null || e.speedAccKmh <= e.kmh / 2)
+            val moving = e.kmh >= c.movingKmh && goodForMoving
+            if (moving || (e.kmh >= c.crawlKmh && goodForCrawl && !onFoot)) n = n.copy(lastMovingMs = e.atMs)
+            if (moving) n = n.moved()
+            e.window?.let { w -> n = n.copy(windowAtMs = e.atMs, windowKmh = w.medianKmh, windowM = w.distanceM, windowSpanMs = w.spanMs) }
             n
         }
+        is TripEvent.Steps -> if (e.count >= c.minSteps) s.copy(stepsAtMs = maxOf(s.stepsAtMs, e.atMs)) else s
         is TripEvent.CarBluetooth -> linkChange(s.copy(carBt = e.connected), s, e.atMs)
         is TripEvent.CarMode -> linkChange(s.copy(carMode = e.on), s, e.atMs)
         is TripEvent.ManualStart -> s.copy(
@@ -181,6 +264,32 @@ object TripEngine {
         }
         is TripEvent.ServiceStopped -> s.copy(driving = false, auto = false)
         is TripEvent.Tick -> s
+    }
+
+    private fun arVehicle(s: TripState, at: Long, confidence: Int, c: TripConfig): TripState {
+        var n = s
+        if (confidence >= c.vehicleSeenConfidence) n = n.copy(vehicleSeenAtMs = at)
+        if (confidence >= c.startArConfidence) n = n.copy(arStrongAtMs = at)
+        if (confidence >= c.pairArConfidence) {
+            val fresh = n.arRunStartMs < 0 || at - n.arRunLastMs > c.arRunGapMs
+            n = n.copy(arRunStartMs = if (fresh) at else n.arRunStartMs, arRunLastMs = at)
+        }
+        return n
+    }
+
+    /** Any other activity on top ends a sustained IN_VEHICLE run. */
+    private fun brokenRun(s: TripState) = s.copy(arRunStartMs = -1, arRunLastMs = -1)
+
+    /** On foot lately: Activity Recognition said walking/on foot/running, or the step detector counted steps. */
+    private fun footRecent(s: TripState, at: Long, c: TripConfig, arMs: Long = c.footRecentMs) =
+        (maxOf(s.walkAtMs, s.footAtMs) >= 0 && at - maxOf(s.walkAtMs, s.footAtMs) <= arMs) || (s.stepsAtMs >= 0 && at - s.stepsAtMs <= c.stepsRecentMs)
+
+    /** Activity Recognition is sure enough: one ≥85% reading, or IN_VEHICLE across updates spanning a minute. */
+    private fun arStrong(s: TripState, at: Long, c: TripConfig): String? = when {
+        s.arStrongAtMs >= 0 && at - s.arStrongAtMs <= c.arFreshMs -> "AR in a vehicle"
+        s.arRunStartMs >= 0 && s.arRunLastMs - s.arRunStartMs >= c.arSustainMs && at - s.arRunLastMs <= c.arFreshMs ->
+            "AR in a vehicle for ${(s.arRunLastMs - s.arRunStartMs) / 1000} s"
+        else -> null
     }
 
     /** Recent travel evidence: we're in a trip that a manual stop can snooze. */
@@ -204,23 +313,74 @@ object TripEngine {
         else -> n
     }
 
-    private fun startReason(s: TripState, before: TripState, e: TripEvent, c: TripConfig): String? = when (e) {
-        is TripEvent.CarBluetooth -> if (e.connected) "Car Bluetooth connected" else null
-        is TripEvent.CarMode -> if (e.on) "Car mode on" else null
-        is TripEvent.ArEnter -> "In a vehicle"
-        is TripEvent.ArActivity -> when {
-            e.type != Activity.IN_VEHICLE -> null
-            e.confidence >= c.startArConfidence -> "In a vehicle (${e.confidence}%)"
-            e.confidence >= c.pairArConfidence && before.vehicleHintAtMs >= 0 && e.atMs - before.vehicleHintAtMs <= c.pairWindowMs ->
-                "In a vehicle (twice, ${e.confidence}%)"
+    /**
+     * Whether to start, and if not, why a likely start was held back (for the log).
+     * Car Bluetooth (only the car you picked) and car mode start at once. Otherwise GPS must show
+     * travel: a median of 22 km/h over 30 s covering 200 m, or a strong AR reading plus 15 km/h.
+     * Walking, on foot, running or steps in the last minute or two raise that to 30 km/h sustained.
+     */
+    private fun startReason(s: TripState, e: TripEvent, c: TripConfig): Pair<String?, String?> {
+        when (e) {
+            is TripEvent.CarBluetooth -> return (if (e.connected) "Car Bluetooth connected" else null) to null
+            is TripEvent.CarMode -> return (if (e.on) "Car mode on" else null) to null
+            is TripEvent.ArEnter, is TripEvent.ArActivity, is TripEvent.Speed -> Unit
+            else -> return null to null
+        }
+        val at = e.atMs
+        val ar = arStrong(s, at, c)
+        val fresh = s.windowAtMs >= 0 && at - s.windowAtMs <= c.windowFreshMs
+        val onFoot = footRecent(s, at, c)
+        val bike = s.bikeAtMs >= 0 && at - s.bikeAtMs <= c.bikeLookbackMs
+        var need = if (bike) c.bikeStartSpeedKmh else c.startSpeedKmh
+        if (onFoot) need = maxOf(need, c.footVetoKmh)
+        val kmh = s.windowKmh
+        val travel = "%.0f km/h median over %d s, %.0f m".format(java.util.Locale.US, kmh, s.windowSpanMs / 1000, s.windowM)
+        // The ground covered must match the speed (GPS wander reports speed but goes nowhere).
+        val consistent = s.windowM >= c.distanceConsistency * kmh / 3.6 * (s.windowSpanMs / 1000.0)
+        if (fresh && consistent && kmh >= need && s.windowSpanMs >= c.startSpeedForMs && s.windowM >= c.startDistanceM) {
+            return "Moving at $travel" to null
+        }
+        val arNeed = if (onFoot) need else maxOf(c.arSpeedKmh, if (bike) need else 0.0)
+        if (ar != null && fresh && consistent && kmh >= arNeed && s.windowSpanMs >= c.arSpeedSpanMs && s.windowM >= c.arSpeedDistanceM) {
+            return "$ar, moving at $travel" to null
+        }
+        // Held back: say why when something looked like a trip.
+        val looked = ar != null || (fresh && kmh >= c.probeSpeedKmh) ||
+            (e is TripEvent.Speed && e.kmh >= c.startSpeedKmh) ||
+            (e is TripEvent.ArActivity && e.type == Activity.IN_VEHICLE && e.confidence >= c.pairArConfidence) || e is TripEvent.ArEnter
+        if (!looked) return null to null
+        val foot = when {
+            s.stepsAtMs >= 0 && at - s.stepsAtMs <= c.stepsRecentMs -> "steps in the last minute"
+            onFoot -> "AR said on foot lately"
             else -> null
         }
-        is TripEvent.Speed ->
-            if (s.runStartMs >= 0 && s.runLastMs - s.runStartMs >= c.startSpeedForMs) "Moving at ${e.kmh.toInt()} km/h" else null
-        else -> null
+        val why = when {
+            foot != null && fresh && kmh >= c.startSpeedKmh -> "$foot · $travel, need ${c.footVetoKmh.toInt()} km/h"
+            !fresh && ar != null -> "$ar, waiting for GPS to confirm the speed"
+            !fresh -> if (e is TripEvent.Speed && e.kmh >= c.startSpeedKmh) {
+                "${"%.0f".format(java.util.Locale.US, e.kmh)} km/h not confirmed by accurate fixes"
+            } else {
+                "AR not sure enough (need ${c.startArConfidence}% or a minute), and no confirmed speed"
+            }
+            foot != null -> "$foot · $travel"
+            else -> "$travel, need ${need.toInt()} km/h for ${c.startSpeedForMs / 1000} s and ${c.startDistanceM.toInt()} m"
+        }
+        return null to why
+    }
+
+    /** GPS checks cost battery: after one, wait [TripConfig.probeCooldownMs] unless the hint is strong. */
+    private fun probeAllowed(s: TripState, e: TripEvent, c: TripConfig): Boolean {
+        if (s.probeAtMs < 0 || e.atMs - s.probeAtMs >= c.probeMs + c.probeCooldownMs || e.atMs < s.probeAtMs) return true
+        return when (e) {
+            is TripEvent.ArEnter -> true
+            is TripEvent.ArActivity -> e.confidence >= c.movingArConfidence && !footRecent(s, e.atMs, c)
+            is TripEvent.Speed -> e.kmh >= c.startSpeedKmh && (e.accuracyM ?: 0f) <= c.crawlMaxAccuracyM
+            else -> false
+        }
     }
 
     private fun wantsProbe(e: TripEvent, c: TripConfig): Boolean = when (e) {
+        is TripEvent.ArEnter -> true
         is TripEvent.ArActivity -> e.type == Activity.IN_VEHICLE && e.confidence >= c.probeArConfidence
         is TripEvent.Speed -> e.kmh >= c.probeSpeedKmh
         else -> false
@@ -237,8 +397,11 @@ object TripEngine {
                 if (s.walkAtMs >= s.exitAtMs) return "Left the vehicle"
                 if (at - s.exitAtMs >= c.exitConfirmMs) return "Left the vehicle"
             }
+            if (s.stepsAtMs > ref && idle >= c.stepsStopMs) return "Walking (steps after the stop)"
             if (s.walkAtMs > ref && idle >= c.walkStopMs) return "Walking"
             if (s.unlinkAtMs >= 0 && at - maxOf(s.unlinkAtMs, ref) >= c.unlinkStopMs) return "Car disconnected"
+            // At home: AR says still since the stop, nothing has hinted at a vehicle since, no movement for 2 min.
+            if (s.stillAtMs > ref && s.vehicleSeenAtMs <= ref && idle >= c.stillStopMs) return "Still for ${c.stillStopMs / 60_000} min"
         }
         val grace = when {
             s.carLinked -> c.stationaryLinkedStopMs

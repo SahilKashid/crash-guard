@@ -6,7 +6,6 @@ import androidx.core.content.edit
 import dev.sahilkashid.crashguard.alert.AlertController
 import dev.sahilkashid.crashguard.alert.AlertState
 import dev.sahilkashid.crashguard.alert.CallChainRunner
-import dev.sahilkashid.crashguard.alert.Notifications
 import dev.sahilkashid.crashguard.driving.AutoStart
 import dev.sahilkashid.crashguard.driving.DrivingService
 import dev.sahilkashid.crashguard.driving.StartFallback
@@ -52,8 +51,39 @@ object TripCoordinator {
             save(app, d.state)
             d.actions to TripNarration.outcome(s, event, d)
         }
-        note?.let { TripLog.log(app, "TRIP", "${TripNarration.event(event)} → $it") }
+        note?.let { logOutcome(app, "${TripNarration.event(event)} → $it", event.atMs) }
         actions.forEach { perform(app, it) }
+    }
+
+    private var lastHeldBackLogMs = 0L
+
+    /** Held-back starts can repeat with every fix: log one every 30 s, keep the rest as the latest signal. */
+    private fun logOutcome(app: Context, line: String, atMs: Long) {
+        if (line.contains("→ No start") && atMs - lastHeldBackLogMs in 0 until 30_000) {
+            TripLog.noteSignal(app, line, atMs)
+            return
+        }
+        if (line.contains("→ No start")) lastHeldBackLogMs = atMs
+        TripLog.log(app, "TRIP", line)
+    }
+
+    private var stepCount = 0
+    private var stepLastMs = -1L
+    private var stepSentMs = 0L
+
+    /** Steps from the step detector, batched: one event per 15 s at most. [atMs] is the wall time of the last step. */
+    fun onSteps(context: Context, count: Int, atMs: Long) {
+        val send = synchronized(lock) {
+            stepCount += count
+            stepLastMs = maxOf(stepLastMs, atMs)
+            if (System.currentTimeMillis() - stepSentMs < 15_000) null else {
+                val e = TripEvent.Steps(stepLastMs, stepCount)
+                stepCount = 0
+                stepSentMs = System.currentTimeMillis()
+                e
+            }
+        }
+        send?.let { send(context, it) }
     }
 
     /** Saved state says driving, but no service runs and no start is pending. */
@@ -63,39 +93,32 @@ object TripCoordinator {
     /** A low-power or passive fix arrived while Driving mode is off. */
     fun onIdleFix(context: Context, location: Location, source: String) {
         val app = context.applicationContext
-        val kmh = synchronized(lock) {
+        val fix = location.toFix()
+        val ingest = synchronized(lock) {
             val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val history = SpeedEstimator.decode(prefs.getString(KEY_FIXES, null))
-            val fix = Fix(
-                atMs = location.time,
-                lat = location.latitude,
-                lon = location.longitude,
-                accuracyM = if (location.hasAccuracy()) location.accuracy else null,
-                speedKmh = if (location.hasSpeed() && (!location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond < 3f)) {
-                    location.speed * 3.6
-                } else {
-                    null
-                },
-            )
-            if (history.lastOrNull()?.atMs?.let { it >= fix.atMs } == true) return
-            val kept = (history + fix).filter { fix.atMs - it.atMs <= SpeedEstimator.MAX_SPAN_MS }.takeLast(12)
-            prefs.edit { putString(KEY_FIXES, SpeedEstimator.encode(kept)) }
-            SpeedEstimator.estimate(history, fix)
+            val i = SpeedEstimator.ingest(history, fix) ?: return
+            prefs.edit { putString(KEY_FIXES, SpeedEstimator.encode(i.kept)) }
+            i
         }
-        logFix(app, source, location, kmh)
-        if (kmh != null) send(app, TripEvent.Speed(System.currentTimeMillis(), kmh))
+        logFix(app, source, location, ingest.kmh, ingest)
+        val kmh = ingest.kmh ?: ingest.window?.medianKmh ?: return
+        send(app, TripEvent.Speed(System.currentTimeMillis(), kmh, fix.accuracyM, fix.speedAccKmh, ingest.window))
     }
 
     private var lastFixLogMs = 0L
 
-    /** Fixes can come every few seconds: log moving ones, and one still fix per minute. */
-    private fun logFix(app: Context, source: String, l: Location, kmh: Double?) {
+    /** Fixes can come every few seconds: log moving ones (at most every 10 s), and one still fix per minute. */
+    private fun logFix(app: Context, source: String, l: Location, kmh: Double?, i: Ingest) {
         val now = System.currentTimeMillis()
-        if ((kmh ?: 0.0) < 12.0 && now - lastFixLogMs < 60_000) return
+        val gap = if ((kmh ?: 0.0) < 12.0) 60_000 else 10_000
+        if (now - lastFixLogMs < gap) return
         lastFixLogMs = now
         val acc = if (l.hasAccuracy()) " ±${l.accuracy.toInt()} m" else ""
         val speed = kmh?.let { "%.0f km/h".format(java.util.Locale.US, it) } ?: "speed unknown"
-        TripLog.log(app, "LOC", "$source fix · $speed$acc · ${l.provider ?: "?"}")
+        val w = i.window?.let { "median %.0f km/h, %.0f m in %d s".format(java.util.Locale.US, it.medianKmh, it.distanceM, it.spanMs / 1000) }
+            ?: "unverified: ${i.windowWhy}"
+        TripLog.log(app, "LOC", "$source fix · $speed$acc · ${l.provider ?: "?"} · $w")
     }
 
     private fun perform(app: Context, action: TripAction) {
@@ -110,9 +133,10 @@ object TripCoordinator {
                     startFailed(app, "startForegroundService", t, attempt = 0)
                 }
             }
+            // No "trip ended" notification: Driving mode's own notification simply goes away.
             is TripAction.Stop -> {
+                TripLog.log(app, "STOP", "Auto stop · ${action.reason}")
                 DrivingService.stop(app)
-                Notifications.post(app, Notifications.ID_TRIP_END, Notifications.tripEnded(app, action.reason))
             }
             is TripAction.Probe -> if (action.on) AutoStart.startProbe(app) else AutoStart.stopProbe(app)
         }
@@ -131,6 +155,16 @@ object TripCoordinator {
         send(app, TripEvent.ServiceStopped(System.currentTimeMillis()))
         StartFallback.askForTap(app, reason)
     }
+
+    /** Fixes reduced for the speed checks; speed accuracy counts only when Android reports it. */
+    private fun Location.toFix() = Fix(
+        atMs = time,
+        lat = latitude,
+        lon = longitude,
+        accuracyM = if (hasAccuracy()) accuracy else null,
+        speedKmh = if (hasSpeed() && (!hasSpeedAccuracy() || speedAccuracyMetersPerSecond < 3f)) speed * 3.6 else null,
+        speedAccKmh = if (hasSpeedAccuracy()) speedAccuracyMetersPerSecond * 3.6 else null,
+    )
 
     private fun load(app: Context): TripState =
         TripCodec.decode(app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_STATE, null)).also { _state.value = it }

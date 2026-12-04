@@ -121,7 +121,13 @@ class TripNarrationTest {
 
     @Test
     fun saysWhatItStarted() {
-        assertEquals("START · In a vehicle", outcome(on, TripEvent.ArEnter(1)))
+        assertEquals("Speed check on for 3 min", outcome(on, TripEvent.ArEnter(1)))
+        assertEquals(
+            "No start · AR not sure enough (need 85% or a minute), and no confirmed speed",
+            outcome(on.copy(probeAtMs = 0, probeUntilMs = 180_000), TripEvent.ArEnter(1)),
+        )
+        val moving = on.copy(windowAtMs = 1, windowKmh = 40.0, windowM = 400.0, windowSpanMs = 35_000)
+        assertEquals("START · Moving at 40 km/h median over 35 s, 400 m", outcome(moving, TripEvent.Speed(2, 40.0)))
         assertEquals("START · Car Bluetooth connected", outcome(on, TripEvent.CarBluetooth(1, true)))
     }
 

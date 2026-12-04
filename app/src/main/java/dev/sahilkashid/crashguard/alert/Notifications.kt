@@ -21,6 +21,7 @@ object Notifications {
     const val ID_DRIVING = 2001
     const val ID_ALERT = 2002
     const val ID_RESULT = 2003
+    /** v0.1.0 posted a "Trip ended" note under this id. Nothing posts it now; it is only cancelled. */
     const val ID_TRIP_END = 2005
     const val ID_TRIP_TAP = 2006
     const val ID_WATCHER = 2007
@@ -118,23 +119,6 @@ object Notifications {
             .setAutoCancel(true)
             .setTimeoutAfter(30 * 60_000L)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
-            .build()
-    }
-
-    /** Brief note after auto trip detection turns Driving mode off. */
-    fun tripEnded(context: Context, reason: String): Notification {
-        val open = PendingIntent.getActivity(
-            context, 8, Intent(context, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        return NotificationCompat.Builder(context, CHANNEL_DRIVING)
-            .setSmallIcon(R.drawable.ic_stat_guard)
-            .setColor(DRIVE_COLOR)
-            .setContentTitle("Trip ended. Driving mode off")
-            .setContentText(reason)
-            .setContentIntent(open)
-            .setAutoCancel(true)
-            .setTimeoutAfter(10 * 60_000L)
             .build()
     }
 

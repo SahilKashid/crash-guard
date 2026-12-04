@@ -34,18 +34,30 @@ class TripCoordinatorRobolectricTest {
     fun staleDrivingStateNoLongerBlocksTheNextTrip() {
         // Saved "driving" from a process that died, with no service running now.
         saved(TripState(autoTrip = true, driving = true, auto = true, startedAtMs = 0, lastMovingMs = 0, movedSinceStart = true))
-        TripCoordinator.send(app, TripEvent.ArEnter(System.currentTimeMillis()))
+        TripCoordinator.send(app, TripEvent.CarMode(System.currentTimeMillis(), true))
         assertTrue("Driving mode was started", startedService())
         val log = TripLog.entries(app).map { it.text }
         assertTrue(log.toString(), log.any { it.contains("wasn't running") })
-        assertTrue(log.toString(), log.any { it.startsWith("AR: entered vehicle → START") })
+        assertTrue(log.toString(), log.any { it.startsWith("Car mode on → START") })
     }
 
     @Test
     fun theOldStuckSnoozeIsClearedOnTheNextSignal() {
         saved(TripState(autoTrip = true, snoozed = true))
-        TripCoordinator.send(app, TripEvent.ArActivity(System.currentTimeMillis(), Activity.IN_VEHICLE, 85))
-        assertTrue(startedService())
+        TripCoordinator.send(app, TripEvent.CarMode(System.currentTimeMillis(), true))
+        assertTrue(TripLog.entries(app).map { it.text }.toString(), startedService())
+    }
+
+    @Test
+    fun anAutoStopLeavesNoNotificationBehind() {
+        val now = System.currentTimeMillis()
+        DrivingService.lastStartRequestMs = now // the service is "starting", so the state isn't stale
+        saved(TripState(autoTrip = true, driving = true, auto = true, startedAtMs = now - 600_000, lastMovingMs = now - 600_000, movedSinceStart = true))
+        TripCoordinator.send(app, TripEvent.Tick(now))
+        assertTrue("stopped", !TripCoordinator.current(app).driving)
+        val nm = app.getSystemService(android.app.NotificationManager::class.java)
+        assertTrue("no trip-ended notification", shadowOf(nm).allNotifications.isEmpty())
+        assertTrue(TripLog.entries(app).any { it.text.startsWith("Auto stop") })
     }
 
     @Test

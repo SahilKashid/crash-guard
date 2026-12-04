@@ -60,12 +60,12 @@ object VehicleContext {
 /**
  * Auto trip detection's low-power signals. None of these keep the CPU awake:
  * Activity Recognition transitions and 30 s activity updates (computed on the sensor hub),
- * passive location (fixes other apps already asked for), and a short balanced-power probe
- * when Activity Recognition hints at a vehicle. Car Bluetooth and car mode come as broadcasts.
+ * passive location (fixes other apps already asked for), and a short GPS speed check
+ * when Activity Recognition hints at a vehicle (it ends as soon as a trip starts). Car Bluetooth and car mode come as broadcasts.
  */
 object AutoStart {
     private const val ACTIVITY_INTERVAL_MS = 30_000L
-    private const val PROBE_INTERVAL_MS = 10_000L
+    private const val PROBE_INTERVAL_MS = 5_000L
     private const val PROBE_DURATION_MS = 180_000L
     private const val REARM_MS = 6 * 60 * 60_000L
     const val ACTION_REARM = "dev.sahilkashid.crashguard.REARM"
@@ -179,12 +179,13 @@ object AutoStart {
             return
         }
         try {
-            val request = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, PROBE_INTERVAL_MS)
+            // GPS accuracy: a start needs fixes within ±20 m (Wi-Fi/cell fixes wander enough to fake a drive).
+            val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, PROBE_INTERVAL_MS)
                 .setDurationMillis(PROBE_DURATION_MS)
                 .build()
             LocationServices.getFusedLocationProviderClient(context).requestLocationUpdates(request, locationIntent(context, PROBE))
                 .addOnFailureListener { TripLog.error(context, "Speed check refused", it) }
-            TripLog.log(context, "PROBE", "Speed check: balanced location every 10 s for 3 min")
+            TripLog.log(context, "PROBE", "Speed check: GPS every 5 s for up to 3 min")
         } catch (t: Throwable) {
             TripLog.error(context, "Speed check refused", t)
         }
@@ -343,7 +344,7 @@ class CarLinkReceiver : BroadcastReceiver() {
                             @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                         }
                         val connected = action == BluetoothDevice.ACTION_ACL_CONNECTED
-                        val isCar = settings.carBtAddress.isNotBlank() && device?.address?.equals(settings.carBtAddress, ignoreCase = true) == true
+                        val isCar = CarLink.isCar(settings.carBtAddress, device?.address)
                         TripLog.log(
                             context, "BT",
                             "${if (connected) "Connected" else "Disconnected"} ${if (isCar) "your car (${settings.carBtName.ifBlank { settings.carBtAddress }})" else "another device"}",

@@ -46,8 +46,8 @@ object TripWatcher {
 }
 
 /**
- * "Watching for trips": a foreground service that does nothing on its own. No sensors, no location,
- * no wake lock, no timers. Being a foreground service keeps the app's process out of Samsung's
+ * "Watching for trips": a foreground service that does almost nothing on its own. No location, no wake
+ * lock, no timers; the only sensor is the hardware step detector (non-wake-up, batched on the sensor hub). Being a foreground service keeps the app's process out of Samsung's
  * clean-ups and deep sleep, so Activity Recognition, Bluetooth and location broadcasts keep arriving.
  * It also listens for car mode, which only reaches running apps. Trips are started by [TripCoordinator].
  */
@@ -79,6 +79,8 @@ class TripWatcherService : Service() {
                 return@launch
             }
             AutoStart.register(app, "trip watcher $why")
+            StepWatch.start(app, StepWatch.Owner.WATCHER)
+            CarLink.verify(app, s.carBtAddress, "trip watcher $why")
             val car = AutoStart.inCarMode(app)
             if (car != TripCoordinator.current(app).carMode) TripCoordinator.send(app, TripEvent.CarMode(System.currentTimeMillis(), car))
         }
@@ -113,6 +115,7 @@ class TripWatcherService : Service() {
 
     override fun onDestroy() {
         carMode?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
+        StepWatch.stop(this, StepWatch.Owner.WATCHER)
         _running.value = false
         TripLog.log(this, "SYS", "Trip watcher off")
         super.onDestroy()
