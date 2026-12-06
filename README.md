@@ -4,6 +4,13 @@ Car crash detection for Android, built for the Samsung Galaxy S26 (Android 16). 
 
 > **Disclaimer: Crash Guard is not a certified safety or emergency device.** It is a personal, unaudited, sideloaded app. It can miss real crashes and raise false alarms. It depends on sensors, GPS, mobile signal, battery and Android permissions that can fail or be revoked. Its thresholds were tuned on synthetic sensor traces, not real crash data. Don't rely on it as your only way to get help, and never interact with it while driving.
 
+## What's new in 0.1.1
+
+- **No alerts while you're on foot.** An alert now needs real vehicle speed: 25 km/h or more on accurate GPS in the last 90 s (3 min while Activity Recognition still says you're in a vehicle). Footsteps, a walking or running rhythm, or Activity Recognition seeing you walk or run cancel a possible crash below 30 km/h, and a phone spinning in your hand or pocket without vehicle speed is a tumble, not a rollover. This fixes the false alerts from running for a bus and from pocketing the phone after getting off.
+- **U-turns no longer set off an alert.** Rotation is split into the car turning (yaw) and the phone rolling or pitching, and a candidate needs a genuine sharp impact plus independent corroboration.
+- **Trip detection fixes.** Walking (even briskly, or with GPS drift) no longer starts Driving mode, Driving mode ends sooner after you get out (walking away, 2 min standing still, or the car Bluetooth disconnecting), and running after getting out no longer keeps it on.
+- **No leftover trip notification.** The Driving mode notification disappears when a trip ends, and there's no "Trip ended" note any more.
+
 ## How detection works
 
 The design is original and based on publicly described principles of phone crash detection: multi-sensor fusion, a context gate and a scored classifier. No vendor code or models are used.
@@ -42,13 +49,13 @@ Every candidate, fired or not, is saved on the phone with all its features and e
 
 These fire: frontal crash at 40 and 50 km/h (with or without mic, and with accelerometer only), rear impact, rollover, side impact while stopped at a light, a side impact in the middle of a turn (on Low), severe impact after slowing from 40 to 18 km/h, a side impact after a minute at a red light, a full roll at 60 km/h, crash in a tunnel with no GPS after impact, and a phone thrown off its mount.
 
-These never fire, on Low, Normal or High: a slow U-turn (15–25 km/h, 180° in 3–5 s), a **quick U-turn with a pause to check traffic while the phone tips, swivels and knocks its holder at 2.6–3.2 g** (the v0.1.0 false alarm, which fired even on Low), a U-turn with the phone sliding in the cupholder and 1.5–2 g bumps, a U-turn then parking at the kerb, a three-point turn, a roundabout, and a sharp turn then stopping.
+These never fire, on Low, Normal or High: a slow U-turn (15–25 km/h, 180° in 3–5 s), a **quick U-turn with a pause to check traffic while the phone tips, swivels and knocks its holder at 2.6–3.2 g** (a 0.1.0 false alarm, which fired even on Low), a U-turn with the phone sliding in the cupholder and 1.5–2 g bumps, a U-turn then parking at the kerb, a three-point turn, a roundabout, and a sharp turn then stopping.
 
 These don't fire: mild bump at 15 km/h, phone dropped while parked, phone dropped in a parked car, phone dropped while driving, phone tossed on the seat, pothole, speed bump followed by stopping at a signal, hard braking (doesn't even open a candidate), impact followed by driving on, slowing gradually long after an impact, and anything more than 90 s after the last drive (3 min while Activity Recognition says vehicle), or in a trip that never reached 25 km/h.
 
 **On foot never fires, on any level:** running for a bus straight after a ride with the phone flipping in your hand and knocking your fingers at 3.5–4 g, sprinting with the phone in a pocket, the phone dropped while running (free fall, 9 g, tumble), jogging, and getting off and pocketing the phone (130° flip, 6.5 g knock) with a walk before it or steps after it.
 
-**Recorded false alarms.** All 12 alerts in a real exported log (Crash Guard 0.1.0 and the first v0.1.1 test build) are replayed through today's decision: none fires, on any level. They include running for a bus (6 Dec, 19:02) and getting off and pocketing the phone (6 Dec, 10:52).
+**Recorded false alarms.** All 12 alerts in a real exported log (from 0.1.0 and a pre-release test build) are replayed through the 0.1.1 decision: none fires, on any level. They include running for a bus (6 Dec, 19:02) and getting off and pocketing the phone (6 Dec, 10:52).
 
 Every scenario runs three ways: at 400 Hz with GPS every second; at the **watch rates** (200 Hz accel, 100 Hz gyro, 2 s batches, adaptive GPS, burst after a 0.5 s delay); and at the **100 Hz floor** used on phones with a small sensor FIFO. All fire / no-fire results are the same at watch rates. For the frontal crash, the features and score at watch rates are checked against 400 Hz (score within 5 points). At the 100 Hz floor, the 8 ms phone drops on a hard floor no longer even open a candidate, which is still a no-alarm result.
 
@@ -66,7 +73,7 @@ The goal: as little battery as possible without weakening detection.
 
 **Expected drain (estimates, not measured on the S26).** These come from public component figures, not a power meter. The real numbers depend on the phone, signal and screen.
 
-| | Earlier debug builds | 0.1.0 |
+| | Earlier debug builds | 0.1.0 and later |
 |---|---|---|
 | CPU | Awake all drive (wake lock) | Asleep between 2 s batches |
 | Sensor samples handled | ~1,000/s | ~325/s (burst only on a candidate) |
@@ -189,7 +196,7 @@ Ask each emergency contact to **star you / mark you as a favourite** and allow y
 
 ## Install and first run on the Galaxy S26
 
-1. Download `CrashGuard-0.1.0.apk` from the [latest release](https://github.com/SahilKashid/crash-guard/releases/latest) and open it. Allow installs from your browser or My Files if asked. Installing over the earlier debug builds keeps your settings.
+1. Download `CrashGuard-0.1.1.apk` from the [latest release](https://github.com/SahilKashid/crash-guard/releases/latest) and open it. Allow installs from your browser or My Files if asked. It installs over 0.1.0 and the earlier test builds and keeps your settings.
 2. **Allow restricted settings.** Android 13+ blocks SMS and Call log access for sideloaded apps. Open Crash Guard once, go to **Settings › Apps › Crash Guard**, tap **⋮** (top right), then **Allow restricted settings**, and confirm. If the menu item isn't there yet, try granting SMS in step 3 first (it will be refused), then come back.
 3. In Crash Guard, tap **SETUP** and work down the list:
    - **Notifications:** Allow.
@@ -233,4 +240,4 @@ The release build is minified with R8 and resource shrinking, and signed with th
 
 - applicationId: `dev.sahilkashid.crashguard`
 - minSdk 29, targetSdk 37
-- Version 0.1.0 (versionCode 4). This is the first versioned release; earlier sideloaded APKs were temporary debug iterations (up to versionCode 3).
+- Version 0.1.1 (versionCode 7). 0.1.0 was versionCode 4; versionCodes 5–6 were pre-release test builds of 0.1.1.

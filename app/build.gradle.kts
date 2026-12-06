@@ -4,6 +4,8 @@ plugins {
 }
 
 android {
+    // kotlinx-coroutines' debug-agent stub; unused at runtime.
+    packaging { resources { excludes += "DebugProbesKt.bin" } }
     namespace = "dev.sahilkashid.crashguard"
     compileSdk {
         version = release(37) {
@@ -15,9 +17,9 @@ android {
         applicationId = "dev.sahilkashid.crashguard"
         minSdk = 29
         targetSdk = 37
-        // Debug iterations bump versionCode only, never versionName. 5–6: test builds for the next release (v0.1.1).
-        versionCode = 6
-        versionName = "0.1.0"
+        // Test builds bump versionCode only, never versionName. 0.1.0 = 4, test builds 5–6, 0.1.1 = 7.
+        versionCode = 7
+        versionName = "0.1.1"
     }
 
     dependenciesInfo {
