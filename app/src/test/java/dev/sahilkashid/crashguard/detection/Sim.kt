@@ -209,6 +209,37 @@ class Sim(
     /** The phone tips by [deg] about [axis] over [seconds] (sliding in a cupholder), car going straight. */
     fun tip(seconds: Double, deg: Double, axis: V3) = turn(seconds, 0.0, axis.unit() * Math.toRadians(deg / seconds))
 
+    /**
+     * On foot with the phone in a hand or pocket: footfalls peaking at [peakG] at [cadenceHz], the phone
+     * swinging ±[swingDeg] about its side axis once every two steps. GPS reports [kmh].
+     */
+    fun gait(seconds: Double, cadenceHz: Double, peakG: Double, kmh: Double, swingDeg: Double = 40.0) {
+        speedKmh = kmh
+        val period = 1.0 / cadenceHz
+        val pulse = minOf(0.12, period * 0.4)
+        val baseline = -peakG * pulse * 2 / PI / (period - pulse)
+        val amp = Math.toRadians(swingDeg)
+        val wSwing = 2 * PI * cadenceHz / 2
+        repeat((seconds * hz).toInt()) { i ->
+            val t = i.toDouble() / hz
+            val ph = t % period
+            val up = gravity.unit()
+            val lin = up * (GRAV * if (ph < pulse) peakG * sin(PI * ph / pulse) else baseline)
+            val wNow = amp * wSwing * cos(wSwing * t)
+            val u = SIDE.unit()
+            val rate = u * wNow
+            val th = wNow / hz
+            val c = cos(-th); val s = sin(-th)
+            val g = gravity
+            val cross = V3(u.y * g.z - u.z * g.y, u.z * g.x - u.x * g.z, u.x * g.y - u.y * g.x)
+            gravity = g * c + cross * s + u * ((u dot g) * (1 - c))
+            step(lin, rate)
+        }
+    }
+
+    /** The step detector reports [count] steps now. */
+    fun steps(count: Int) { detector.onSteps(tNs, count) }
+
     fun bang(peakDbfs: Double = -0.5, low: Double = 0.5, high: Double = 0.4) {
         pendingSound = SoundFrame(0, peakDbfs, peakDbfs - 6, low, high)
     }

@@ -85,6 +85,8 @@ data class TripConfig(
     val movingMaxAccuracyM: Float = 50f,
     val crawlMaxSpeedAccKmh: Double = 4.0,
     val movingKmh: Double = 10.0,
+    /** While on foot (AR or steps), only this speed counts as travel: running for a bus reaches 15–20 km/h. */
+    val onFootMovingKmh: Double = 25.0,
     /** Crawling in a jam still counts as travel, unless Activity Recognition says we're on foot. */
     val crawlKmh: Double = 3.0,
     val walkRecentMs: Long = 120_000,
@@ -243,7 +245,7 @@ object TripEngine {
                 (e.speedAccKmh == null || e.speedAccKmh <= c.crawlMaxSpeedAccKmh)
             val goodForMoving = (e.accuracyM == null || e.accuracyM <= c.movingMaxAccuracyM) &&
                 (e.speedAccKmh == null || e.speedAccKmh <= e.kmh / 2)
-            val moving = e.kmh >= c.movingKmh && goodForMoving
+            val moving = e.kmh >= c.movingKmh && goodForMoving && (!onFoot || e.kmh >= c.onFootMovingKmh)
             if (moving || (e.kmh >= c.crawlKmh && goodForCrawl && !onFoot)) n = n.copy(lastMovingMs = e.atMs)
             if (moving) n = n.moved()
             e.window?.let { w -> n = n.copy(windowAtMs = e.atMs, windowKmh = w.medianKmh, windowM = w.distanceM, windowSpanMs = w.spanMs) }

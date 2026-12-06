@@ -45,6 +45,14 @@ data class CrashFeatures(
     val confirmedRollover: Boolean = false,
     /** How many independent signals back the impact (speed drop, stopped, pressure, bang, delta-v, extra hits, roll). */
     val corroboration: Int = 0,
+    /** Fastest accurate GPS speed in the 10 s before the trigger: was a vehicle actually moving? */
+    val vehicleSpeedKmh: Double? = null,
+    /** Tilt from before the trigger, measured again at decision time. */
+    val tiltNowDeg: Double? = null,
+    /** Why the phone looked carried by someone on foot (gait, steps, Activity Recognition), or null. */
+    val onFoot: String? = null,
+    /** Lots of rotation ending about where it started, with no vehicle speed: a phone tumbling in a hand or pocket. */
+    val tumble: Boolean = false,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "trigger" to trigger, "peakG" to peakG, "deltaVKmh" to deltaVKmh, "jerkGps" to jerkGps,
@@ -57,6 +65,7 @@ data class CrashFeatures(
         "gatePassed" to gatePassed, "accelHz" to accelHz, "gyroAvailable" to gyroAvailable,
         "yawDeg" to yawDeg, "turn" to turn, "genuineImpact" to genuineImpact,
         "confirmedRollover" to confirmedRollover, "corroboration" to corroboration,
+        "vehicleSpeedKmh" to vehicleSpeedKmh, "tiltNowDeg" to tiltNowDeg, "onFoot" to onFoot, "tumble" to tumble,
     )
 }
 
@@ -149,6 +158,42 @@ object FeatureExtractor {
     }
 
     /** Standard deviation of |a| in g over the range, or null without samples. */
+    /**
+     * Gait in |a|: regular peaks of at least [minPeakG] above 1 g, 0.25–0.8 s apart (75–240 steps a
+     * minute), at least 6 of them over 2.5 s or more, with steady spacing. A car's vibration is faster
+     * and weaker, and road bumps are irregular. Returns the cadence in steps per second, or null.
+     */
+    fun gaitCadence(ring: Vec3Ring, fromNs: Long, toNs: Long, minPeakG: Double = 0.3): Double? {
+        val peaks = ArrayList<Long>()
+        var smooth = Double.NaN
+        var lastT = -1L
+        var prev = Double.NaN; var prevT = 0L; var rising = false
+        ring.forRange(fromNs, toNs) {
+            val t = ring.time(it)
+            val m = sqrt((ring.x(it) * ring.x(it) + ring.y(it) * ring.y(it) + ring.z(it) * ring.z(it)).toDouble()) / G - 1.0
+            val dt = if (lastT < 0) 0.0 else (t - lastT) / 1e9
+            lastT = t
+            // ~8 Hz low-pass: keeps footfalls, drops engine and road buzz.
+            smooth = if (smooth.isNaN()) m else smooth + (m - smooth) * (dt / (0.02 + dt))
+            if (!prev.isNaN()) {
+                if (smooth > prev) rising = true
+                else if (rising && smooth < prev) {
+                    if (prev >= minPeakG && (peaks.isEmpty() || prevT - peaks.last() >= 250 * MS)) peaks += prevT
+                    rising = false
+                }
+            }
+            prev = smooth; prevT = t
+        }
+        if (peaks.size < 6 || peaks.last() - peaks.first() < 2_500 * MS) return null
+        val gaps = peaks.zipWithNext { a, b -> (b - a) / 1e9 }.sorted()
+        val median = gaps[gaps.size / 2]
+        if (median !in 0.25..0.8) return null
+        val mean = gaps.average()
+        val sd = sqrt(gaps.sumOf { (it - mean) * (it - mean) } / gaps.size)
+        if (sd / mean > 0.35) return null
+        return 1.0 / median
+    }
+
     fun magnitudeStdG(ring: Vec3Ring, fromNs: Long, toNs: Long): Double? {
         var s = 0.0; var s2 = 0.0; var n = 0
         ring.forRange(fromNs, toNs) {
@@ -292,6 +337,64 @@ object FeatureExtractor {
 data class Score(val z: Double, val probability: Double, val contributions: Map<String, Double>)
 
 /** Logistic score: p = sigmoid(bias + Σ weight·ramp(feature)). Unknown features add nothing. */
+/** The verdict on one candidate's features. Pure, so recorded events can be replayed through it. */
+data class Decision(
+    val score: Score,
+    val fire: Boolean,
+    val verdict: String,
+    val genuineImpact: Boolean,
+    val confirmedRollover: Boolean,
+    val corroboration: Int,
+    val vehicleMoving: Boolean,
+    val tumble: Boolean,
+)
+
+object CrashDecision {
+    /**
+     * Rules on top of the score:
+     * - No alert outside a vehicle context ([CrashFeatures.gatePassed]) or while carried on foot.
+     * - Rotation, tilt, rollover and a speed drop only mean something when a vehicle was moving
+     *   (≥ [DetectionConfig.vehicleKmh] at impact). Without that, they are a phone being handled,
+     *   pocketed, dropped or swung, and lots of rotation ending upright is a tumble, never a crash.
+     * - A genuine sharp impact (or a confirmed rollover at speed), backed by enough independent signals.
+     */
+    fun decide(f: CrashFeatures, cfg: DetectionConfig): Decision {
+        val sens = cfg.sensitivity
+        val v = f.vehicleSpeedKmh ?: f.speedAtImpactKmh ?: 0.0
+        val moving = v >= cfg.vehicleKmh
+        val tumble = !moving && f.rotationDeg >= cfg.tumbleRotationDeg && f.orientationDeg <= cfg.tumbleMaxTiltDeg
+        val genuine = f.peakG >= sens.impactFloorG && f.jerkGps >= sens.jerkFloorGps
+        val rollover = moving && f.rotationDeg >= cfg.rolloverRotationDeg &&
+            f.orientationDeg >= cfg.rolloverTiltDeg && (f.tiltNowDeg ?: f.orientationDeg) >= cfg.rolloverTiltDeg
+        val scored = if (moving) f else f.copy(rotationDeg = 0.0, orientationDeg = 0.0, speedDropFrac = null)
+        val corroboration = listOf(
+            (scored.speedDropFrac ?: 0.0) >= 0.5,
+            f.stillAfterS >= 2.0,
+            (f.pressureHpa ?: 0.0) >= 0.3,
+            (f.loudnessDbfs ?: -99.0) >= -6.0 && (f.soundShape ?: 0.0) >= 0.5,
+            f.deltaVKmh >= 8.0,
+            f.secondaryImpacts >= 1,
+            scored.rotationDeg >= 90.0,
+        ).count { it }
+        val score = CrashClassifier.score(scored, cfg.weights)
+        val impactOk = genuine || rollover
+        val backed = corroboration >= sens.minCorroboration || rollover
+        val armed = f.gatePassed && f.onFoot == null && !tumble
+        val fire = armed && impactOk && backed && score.probability >= sens.fireProbability
+        val verdict = when {
+            !f.gatePassed -> "not in a vehicle"
+            f.onFoot != null -> "on foot (${f.onFoot})"
+            tumble -> "phone tumbling, no vehicle speed"
+            fire -> "fired"
+            f.movingAfterKmh != null && f.movingAfterKmh >= cfg.weights.movingAfter.ramp.hi -> "kept driving"
+            !impactOk -> if (f.turn >= 0.5) "turn, no impact" else "no sharp impact"
+            !backed -> "not enough corroboration"
+            else -> "below threshold"
+        }
+        return Decision(score, fire, verdict, genuine, rollover, corroboration, moving, tumble)
+    }
+}
+
 object CrashClassifier {
     fun score(f: CrashFeatures, w: Weights): Score {
         val c = linkedMapOf<String, Double>()

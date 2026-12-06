@@ -9,7 +9,7 @@ private const val G = 9.80665
 private const val MS = 1_000_000L
 private const val S = 1_000_000_000L
 
-data class SpeedFix(val tNs: Long, val kmh: Double, val bearingDeg: Double?)
+data class SpeedFix(val tNs: Long, val kmh: Double, val bearingDeg: Double?, val accuracyM: Float? = null)
 
 /** One finished candidate: fired or not, with the reasons. */
 data class CandidateResult(
@@ -48,6 +48,11 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
     private var rotationAccumDeg = 0.0
     private var inVehicle = false
     private var sawGyro = false
+    /** Last time two accurate fixes in a row showed vehicle speed. */
+    private var lastVehicleNs = Long.MIN_VALUE
+    private var lastGoodFix: SpeedFix? = null
+    private val steps = ArrayDeque<Pair<Long, Int>>()
+    private var lastFootNs = Long.MIN_VALUE
 
     private class Candidate(val t0: Long, val trigger: String, val gate: Boolean, val inVehicle: Boolean) {
         var lastTriggerNs = t0
@@ -72,6 +77,18 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
     }
 
     fun onVehicle(inVehicle: Boolean) { this.inVehicle = inVehicle }
+
+    /** The step detector counted [count] steps at [tNs] (sensor clock). */
+    /** The step detector counted [count] steps at [tNs] (sensor clock; batched, so possibly in the past). */
+    fun onSteps(tNs: Long, count: Int = 1) {
+        steps.addLast(tNs to count)
+        while (steps.isNotEmpty() && steps.last().first - steps.first().first > 60 * S) steps.removeFirst()
+    }
+
+    /** Activity Recognition says walking, running or on foot (at [tNs], sensor clock). */
+    fun onFoot(tNs: Long) { lastFootNs = tNs }
+
+    private fun stepsIn(fromNs: Long, toNs: Long) = steps.filter { it.first in fromNs..toNs }.sumOf { it.second }
 
     /** Raw accelerometer, m/s², gravity included. */
     fun onAccel(tNs: Long, x: Float, y: Float, z: Float): CandidateResult? {
@@ -115,10 +132,17 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
         return advance(frame.tNs)
     }
 
-    fun onLocation(tNs: Long, kmh: Double, bearingDeg: Double?): CandidateResult? {
+    fun onLocation(tNs: Long, kmh: Double, bearingDeg: Double?, accuracyM: Float? = null): CandidateResult? {
         val prev = speeds.lastOrNull()
         if (prev != null && tNs <= prev.tNs) return null // duplicate (fused + passive) or out of order
-        val fix = SpeedFix(tNs, kmh, bearingDeg)
+        val fix = SpeedFix(tNs, kmh, bearingDeg, accuracyM)
+        if (accuracyM == null || accuracyM <= config.vehicleMaxAccuracyM) {
+            val g = lastGoodFix
+            if (kmh >= config.vehicleKmh && g != null && g.kmh >= config.vehicleKmh && tNs - g.tNs <= config.vehicleSustainGapMs * MS) {
+                lastVehicleNs = tNs
+            }
+            lastGoodFix = fix
+        }
         speeds.addLast(fix)
         while (speeds.isNotEmpty() && tNs - speeds.first().tNs > 90 * S) speeds.removeFirst()
         // Learn only in normal driving; an impact would teach it the wrong way round.
@@ -170,8 +194,31 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
         heading.observe(g, m - g, dvdt)
     }
 
-    private fun gate(tNs: Long): Boolean =
-        inVehicle || speeds.any { tNs - it.tNs <= config.gateSpeedLookbackMs * MS && it.kmh >= config.gateSpeedKmh }
+    /**
+     * Armed only in a real vehicle context: sustained vehicle speed in the last 90 s, or in the last
+     * 3 min while Activity Recognition says in a vehicle. Activity Recognition alone never arms it.
+     */
+    private fun gate(tNs: Long): Boolean {
+        if (lastVehicleNs == Long.MIN_VALUE) return false
+        val since = tNs - lastVehicleNs
+        return since <= config.gateVehicleLookbackMs * MS || (inVehicle && since <= config.gateArVehicleLookbackMs * MS)
+    }
+
+    /** Why this looks like someone on foot carrying the phone, or null. */
+    private fun onFootReason(c: Candidate, tNs: Long, vehicleKmh: Double?): String? {
+        if ((vehicleKmh ?: 0.0) >= config.onFootOverrideKmh) return null // clearly a moving vehicle
+        FeatureExtractor.gaitCadence(accel, c.t0 + config.gaitFromMs * MS, c.t0 + config.gaitToMs * MS)?.let {
+            return "gait %.1f steps/s".format(java.util.Locale.US, it)
+        }
+        val before = stepsIn(c.t0 - config.stepsBeforeMs * MS, c.t0)
+        if (before >= config.stepsBeforeMin) return "$before steps before"
+        val after = stepsIn(c.t0 + 1, tNs)
+        if (after >= config.stepsAfterMin) return "$after steps after"
+        if (lastFootNs != Long.MIN_VALUE && c.t0 - lastFootNs <= config.arFootRecentMs * MS &&
+            (lastVehicleNs == Long.MIN_VALUE || lastFootNs >= lastVehicleNs)
+        ) return "Activity Recognition: on foot"
+        return null
+    }
 
     private fun trigger(tNs: Long, kind: String, linG: Double) {
         if (fired != null) return
@@ -232,23 +279,14 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
                 .maxOfOrNull { bearingDiff(p, it.bearingDeg!!) }
         }
         val gNow = imp.gravityBefore
-        val sens = config.sensitivity
-        val genuine = imp.peakG >= sens.impactFloorG && imp.jerkGps >= sens.jerkFloorGps
         // The tilt must still be there at decision time, not just a phone that wobbled.
         val tiltNow = FeatureExtractor.mean(accel, tNs - S, tNs)?.let { gNow.angleDeg(it) } ?: imp.orientationDeg
-        val rollover = imp.rotationDeg >= config.rolloverRotationDeg &&
-            imp.orientationDeg >= config.rolloverTiltDeg && tiltNow >= config.rolloverTiltDeg
         val turn = turnEvidence(imp, headingChange)
-        val corroboration = listOf(
-            (drop ?: 0.0) >= 0.5,
-            still >= 2.0,
-            (imp.pressureHpa ?: 0.0) >= 0.3,
-            (imp.loudnessDbfs ?: -99.0) >= -6.0 && (imp.soundShape ?: 0.0) >= 0.5,
-            imp.deltaVKmh >= 8.0,
-            c.secondary >= 1,
-            imp.rotationDeg >= 90.0,
-        ).count { it }
-        val features = CrashFeatures(
+        val vehicleKmh = speeds.filter {
+            it.tNs in (c.t0 - config.vehicleSpeedLookbackMs * MS)..(c.t0 + 500 * MS) &&
+                (it.accuracyM == null || it.accuracyM <= config.vehicleMaxAccuracyM)
+        }.maxOfOrNull { it.kmh }
+        val draft = CrashFeatures(
             trigger = c.trigger,
             peakG = imp.peakG,
             deltaVKmh = imp.deltaVKmh,
@@ -276,22 +314,18 @@ class CrashDetector(config: DetectionConfig = DetectionConfig()) {
             gyroAvailable = sawGyro,
             yawDeg = imp.yawDeg,
             turn = turn,
-            genuineImpact = genuine,
-            confirmedRollover = rollover,
-            corroboration = corroboration,
+            vehicleSpeedKmh = vehicleKmh,
+            tiltNowDeg = tiltNow,
+            onFoot = if (c.gate) onFootReason(c, tNs, vehicleKmh) else null,
         )
-        val score = CrashClassifier.score(features, config.weights)
-        val impactOk = genuine || rollover
-        val backed = corroboration >= sens.minCorroboration || rollover
-        val fire = c.gate && impactOk && backed && score.probability >= sens.fireProbability
-        val verdict = when {
-            !c.gate -> "not in a vehicle"
-            fire -> "fired"
-            movingAfter != null && movingAfter >= config.weights.movingAfter.ramp.hi -> "kept driving"
-            !impactOk -> if (turn >= 0.5) "turn, no impact" else "no sharp impact"
-            !backed -> "not enough corroboration"
-            else -> "below threshold"
-        }
+        val d = CrashDecision.decide(draft, config)
+        val features = draft.copy(
+            genuineImpact = d.genuineImpact, confirmedRollover = d.confirmedRollover,
+            corroboration = d.corroboration, tumble = d.tumble,
+        )
+        val score = d.score
+        val fire = d.fire
+        val verdict = d.verdict
         val result = CandidateResult(features, score, config.sensitivity, fire, verdict, c.t0)
         candidate = null
         if (fire) fired = result

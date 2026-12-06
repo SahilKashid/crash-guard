@@ -100,9 +100,27 @@ data class DetectionConfig(
     val soundBackgroundFromMs: Long = -3_500,
     val featuresReadyMs: Long = 3_200,
 
-    // Context gate.
-    val gateSpeedKmh: Double = 15.0,
-    val gateSpeedLookbackMs: Long = 60_000,
+    // Context gate. Armed only after real vehicle travel: two accurate fixes at [vehicleKmh] or more,
+    // at most [vehicleSustainGapMs] apart, within the last [gateVehicleLookbackMs] (or, while
+    // Activity Recognition currently says in a vehicle, [gateArVehicleLookbackMs]). Running pace is not a vehicle.
+    val vehicleKmh: Double = 25.0,
+    val vehicleSustainGapMs: Long = 15_000,
+    val vehicleMaxAccuracyM: Float = 25f,
+    val gateVehicleLookbackMs: Long = 90_000,
+    val gateArVehicleLookbackMs: Long = 180_000,
+    /** Vehicle speed at impact: the fastest accurate fix in this span before the trigger. */
+    val vehicleSpeedLookbackMs: Long = 10_000,
+    // On foot: a hard veto unless the vehicle was clearly moving at impact ([onFootOverrideKmh]).
+    val gaitFromMs: Long = -6_000,
+    val gaitToMs: Long = -300,
+    val stepsBeforeMs: Long = 20_000,
+    val stepsBeforeMin: Int = 4,
+    val stepsAfterMin: Int = 6,
+    val arFootRecentMs: Long = 120_000,
+    val onFootOverrideKmh: Double = 30.0,
+    // A phone tumbling in a hand or pocket: lots of rotation, ends up about as it started, no vehicle speed.
+    val tumbleRotationDeg: Double = 300.0,
+    val tumbleMaxTiltDeg: Double = 30.0,
     val inVehicleFreshMs: Long = 10 * 60_000,
     // Fixes come every 1-5 s with the battery-saving location plan, so look back far enough to find one.
     val speedAtImpactMaxAgeMs: Long = 6_000,

@@ -691,6 +691,33 @@ class TripEngineTest {
         assertNull(TripEngine.endReason(TripState(), 10 * MIN))
         assertNotNull(TripEngine.endReason(TripState(driving = true, startedAtMs = 0, movedSinceStart = true), 5 * MIN))
     }
+
+    @Test
+    fun runningForABusAfterGettingOutLetsTheTripEnd() {
+        val t = Trip()
+        t.begin(0)
+        t.speeds(0, 300, 40.0)
+        t.speeds(305, 20, 0.0)
+        // Out of the car and running: GPS shows 14–18 km/h, the step detector counts steps.
+        var s = 330L
+        while (s <= 600) {
+            if ((s - 330) % 15 == 0L) t.send(TripEvent.Steps(s * S, 40))
+            t.send(TripEvent.Speed(s * S, if (s % 10 == 0L) 18.0 else 14.0))
+            if (s % 30 == 0L) t.send(TripEvent.Tick(s * S))
+            s += 5
+        }
+        val stop = t.stoppedAtS()
+        assertTrue("running isn't the trip still moving: stopped at $stop", stop != null && stop <= 480)
+    }
+
+    @Test
+    fun aSlowBusRideWithoutStepsStillCountsAsMoving() {
+        val t = Trip()
+        t.begin(0)
+        t.speeds(0, 600, 15.0)
+        t.idle(0, 600)
+        assertTrue(t.driving)
+    }
 }
 
 class TripCodecTest {
@@ -709,6 +736,7 @@ class TripCodecTest {
         assertEquals(TripState(), TripCodec.decode("{oops"))
         assertEquals(TripState(), TripCodec.decode(null))
     }
+
 }
 
 class SpeedEstimatorTest {

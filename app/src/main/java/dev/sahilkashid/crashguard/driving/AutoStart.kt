@@ -45,10 +45,20 @@ object VehicleContext {
     private val _stillSinceMs = MutableStateFlow(-1L)
     val stillSinceMs: StateFlow<Long> = _stillSinceMs
 
+    /** Wall time Activity Recognition last said walking, running or on foot, or -1. */
+    private val _onFootAtMs = MutableStateFlow(-1L)
+    val onFootAtMs: StateFlow<Long> = _onFootAtMs
+
     fun set(value: Boolean) { _inVehicle.value = value }
 
     fun activity(type: Activity, confidence: Int, atMs: Long) {
         if (type == Activity.IN_VEHICLE && confidence >= 50) _inVehicle.value = true
+        // "In a vehicle" used to last until an EXIT transition, which can come minutes late (or never):
+        // being on foot ends it at once.
+        if ((type == Activity.WALKING || type == Activity.RUNNING || type == Activity.ON_FOOT) && confidence >= 50) {
+            _inVehicle.value = false
+            _onFootAtMs.value = atMs
+        }
         if (type == Activity.STILL && confidence >= 60) {
             if (_stillSinceMs.value < 0) _stillSinceMs.value = atMs
         } else if (type != Activity.STILL && type != Activity.UNKNOWN && type != Activity.TILTING) {

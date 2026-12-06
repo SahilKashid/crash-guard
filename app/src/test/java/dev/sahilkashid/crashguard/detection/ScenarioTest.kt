@@ -106,9 +106,24 @@ open class ScenarioTest {
 
     @Test
     fun severeLowSpeedImpactFires() {
+        // City traffic: up to 40, slowed to 18, then hit.
         val s = sim()
-        s.frontalCrash(18.0, 8.0, 100.0)
+        s.driveTo(40.0)
+        s.ramp(4.0, 18.0)
+        s.hold(3.0)
+        s.pulse(100.0, 8.0, BACKWARD)
+        s.speedKmh = 3.0; s.hold(1.0)
+        s.stopped(12.0)
         assertEquals(s.why(), 1, s.fired.size)
+    }
+
+    /** Trade-off: a trip that never reached 25 km/h (two accurate fixes) never arms the detector. */
+    @Test
+    fun aTripThatNeverReachedVehicleSpeedIsNotArmed() {
+        val s = sim()
+        s.detector.onVehicle(true)
+        s.frontalCrash(18.0, 8.0, 100.0)
+        assertTrue(s.fired.isEmpty())
     }
 
     @Test
@@ -135,6 +150,8 @@ open class ScenarioTest {
     fun phoneDroppedInAParkedCarIsVetoedByFreeFall() {
         val s = sim(Sensitivity.HIGH)
         s.detector.onVehicle(true)
+        s.driveTo(40.0)
+        s.ramp(5.0, 0.0)
         s.stopped(5.0)
         s.freeFall(350.0)
         s.pulse(10.0, 9.0, SIDE)
@@ -269,11 +286,11 @@ open class ScenarioTest {
     }
 
     @Test
-    fun drivingMoreThanAMinuteAgoNoLongerOpensTheGate() {
+    fun drivingMoreThan90sAgoNoLongerOpensTheGate() {
         val s = sim(Sensitivity.HIGH)
         s.driveTo(50.0)
         s.ramp(5.0, 0.0)
-        s.stopped(65.0)
+        s.stopped(95.0)
         s.pulse(100.0, 7.0, BACKWARD)
         s.stopped(12.0)
         assertTrue(s.fired.isEmpty())
@@ -436,5 +453,116 @@ open class ScenarioTest {
         assertTrue(s.why(), f.rotationDeg < 30)
         assertTrue(s.why(), kotlin.math.abs(f.yawDeg) > 90)
         assertTrue(s.fired.isEmpty())
+    }
+
+    // ---- On foot: never an alert. The 6 Dec bus-run and morning false alarms, synthetically. ----
+
+    /** Ride, get out, then [after]. The vehicle stopped within the last 90 s, so the gate is open: on-foot rules must hold. */
+    private fun Sim.rideThen(after: Sim.() -> Unit) {
+        detector.onVehicle(true) // stale "in a vehicle", as on 6 Dec
+        driveTo(40.0)
+        ramp(5.0, 0.0)
+        stopped(3.0)
+        after()
+    }
+
+    @Test
+    fun runningForABusWithThePhoneTumblingInHandNeverFires() {
+        forEachLevel("bus run, phone in hand") {
+            rideThen {
+                gait(20.0, 2.8, 2.5, 13.0, swingDeg = 45.0)
+                rotate(1.0, 360.0, SIDE)          // the phone flips round in the hand…
+                pulse(40.0, 4.0, SIDE)            // …knocks the fingers…
+                gait(1.0, 2.8, 2.5, 12.0)
+                rotate(0.8, 450.0, FORWARD)       // …and again, ending up as it started
+                pulse(30.0, 3.5, UP)
+                gait(3.0, 2.8, 2.5, 12.0)
+                speedKmh = 1.0; stopped(12.0)     // at the bus stop
+            }
+        }
+    }
+
+    @Test
+    fun sprintingWithThePhoneInAPocketNeverFires() {
+        forEachLevel("sprint, phone in pocket") {
+            rideThen {
+                gait(30.0, 3.3, 3.8, 18.0, swingDeg = 65.0)
+                speedKmh = 2.0; stopped(12.0)
+            }
+        }
+    }
+
+    @Test
+    fun phoneDroppedWhileRunningNeverFires() {
+        forEachLevel("dropped while running") {
+            rideThen {
+                gait(15.0, 2.9, 2.6, 12.0)
+                freeFall(300.0)
+                pulse(12.0, 9.0, UP)
+                rotate(0.5, 700.0, SIDE)          // bounces and tumbles
+                pulse(10.0, 5.0, SIDE)
+                speedKmh = 0.0; stopped(15.0)     // lies on the pavement; he stops to pick it up
+            }
+        }
+    }
+
+    @Test
+    fun gettingOffAndPocketingThePhoneNeverFires() {
+        // The morning alarm: just stopped, a few steps, the phone flipped 130° into a pocket with a 6.5 g knock.
+        forEachLevel("pocketing after getting off") {
+            rideThen {
+                stopped(20.0)
+                gait(6.0, 1.9, 0.6, 4.0, swingDeg = 15.0)
+                rotate(0.5, 262.0, SIDE)
+                pulse(30.0, 6.5, FORWARD)
+                gait(10.0, 1.9, 0.6, 4.0, swingDeg = 10.0)
+                speedKmh = 0.0; stopped(10.0)
+            }
+        }
+        // Without a walk before it (the step detector sees the steps after instead).
+        forEachLevel("pocketing, steps after") {
+            rideThen {
+                stopped(20.0)
+                rotate(0.5, 262.0, SIDE)
+                pulse(30.0, 6.5, FORWARD)
+                repeat(6) { steps(3); hold(1.0) }
+                stopped(10.0)
+            }
+        }
+    }
+
+    @Test
+    fun joggingNeverEvenArms() {
+        forEachLevel("jog") {
+            detector.onVehicle(true)
+            gait(60.0, 2.7, 2.2, 10.0)
+            pulse(40.0, 6.0, SIDE)
+            gait(10.0, 2.7, 2.2, 10.0)
+        }
+    }
+
+    @Test
+    fun aSideImpactAfterAMinuteAtARedLightStillFires() {
+        val s = sim()
+        s.detector.onVehicle(true)
+        s.driveTo(40.0)
+        s.ramp(5.0, 0.0)
+        s.stopped(60.0)
+        s.pulse(100.0, 8.0, SIDE)
+        s.stopped(12.0)
+        assertEquals(s.why(), 1, s.fired.size)
+    }
+
+    @Test
+    fun aRolloverAtSpeedStillFiresAndAnUprightRollIsNotATumble() {
+        val s = sim(Sensitivity.LOW)
+        s.driveTo(60.0)
+        s.pulse(60.0, 3.0, SIDE)
+        s.rotate(1.8, 200.0, FORWARD) // a full roll: ends upright, like a tumble, but at 60 km/h
+        s.pulse(50.0, 4.0, UP)
+        s.speedKmh = 5.0; s.hold(1.0)
+        s.stopped(12.0)
+        assertEquals(s.why(), 1, s.fired.size)
+        assertFalse(s.fired.single().features.tumble)
     }
 }

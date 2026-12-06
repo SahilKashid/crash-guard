@@ -219,6 +219,15 @@ class DrivingService : Service(), LocationListener {
             }
         }
         scope.launch { VehicleContext.inVehicle.collect { v -> handler.post { detector.onVehicle(v) } } }
+        // On-foot evidence vetoes crash candidates: steps from the step detector, and AR saying walking/running.
+        scope.launch { StepWatch.steps.collect { t -> handler.post { detector.onSteps(t) } } }
+        scope.launch {
+            VehicleContext.onFootAtMs.collect { at ->
+                if (at < 0) return@collect
+                val t = SystemClock.elapsedRealtimeNanos() - (System.currentTimeMillis() - at).coerceAtLeast(0) * 1_000_000
+                handler.post { detector.onFoot(t) }
+            }
+        }
         scope.launch { VehicleContext.stillSinceMs.collect { handler.post { evaluateLocation() } } }
         scope.launch {
             var wasActive = false
@@ -436,7 +445,7 @@ class DrivingService : Service(), LocationListener {
         _speedKmh.value = kmh
         recentKmh.addLast(kmh)
         while (recentKmh.size > 2) recentKmh.removeFirst()
-        handle(detector.onLocation(location.elapsedRealtimeNanos, kmh, if (location.hasBearing()) location.bearing.toDouble() else null))
+        handle(detector.onLocation(location.elapsedRealtimeNanos, kmh, if (location.hasBearing()) location.bearing.toDouble() else null, lastAccuracyM))
         evaluateLocation()
         reportSpeedToTrip(kmh)
     }

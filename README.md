@@ -28,8 +28,10 @@ The design is original and based on publicly described principles of phone crash
    | Secondary impacts | Further hits within the same event. |
    | **Guards:** free fall before the hit, still driving afterwards | Strong negative weights: a dropped or tossed phone, or a bump the car drove through. |
 
-4. **Context gate.** A candidate can only fire if Activity Recognition says you're in a vehicle, or you've driven at 15 km/h or more within the last minute. This covers being stopped at a light.
-5. **Genuine impact required.** Before any score counts, the hit must be a short, sharp pulse: peak at least **3 g on Low** or **2.5 g on Normal and High**, with a minimum jerk (80 / 60 / 50 g/s). The only exception is a **confirmed rollover**: at least 150° of roll/pitch and a tilt of 60° or more that is still there at decision time.
+4. **Context gate: a vehicle, not your feet.** A candidate can only fire if the GPS showed **vehicle speed (25 km/h or more, on two accurate fixes no more than 15 s apart) in the last 90 s**, or in the last **3 min** while Activity Recognition still says you're in a vehicle. Running for a bus reaches 15–20 km/h, so a lower bar can't tell a sprint from a car. Activity Recognition's "in a vehicle" now ends the moment it says walking, running or on foot, instead of waiting for an exit event that can come minutes late.
+   - **On-foot veto.** Below 30 km/h, a candidate is dropped if the accelerometer shows a **walking or running rhythm** in the 6 s before it (regular footfalls, 1.25–4 steps/s), the step detector counted **4 or more steps in the 20 s before** or **6 or more after**, or Activity Recognition said walking or running since the vehicle last moved (within 2 min).
+   - **Vehicle speed for rotation.** Rotation, rollover, speed drop and "stopped afterwards" only count when the vehicle was doing 25 km/h or more in the 10 s before. Below that, lots of spin that ends where it started (300° or more, back within 30°) is a **phone tumbling** in a hand or pocket and is dropped outright.
+5. **Genuine impact required.** Before any score counts, the hit must be a short, sharp pulse: peak at least **3 g on Low** or **2.5 g on Normal and High**, with a minimum jerk (80 / 60 / 50 g/s). The only exception is a **confirmed rollover**: at least 150° of roll/pitch and a tilt of 60° or more that is still there at decision time, at vehicle speed.
 6. **Corroboration.** Independent signals must back the impact: a speed drop of half or more, being stopped 2 s or more, a pressure rise, a crash-like bang, delta-v of 8 km/h or more, further hits, or 90° of roll/pitch. **Low needs two**, Normal and High one.
 7. **Score.** A logistic model: `p = sigmoid(bias + Σ weight × ramp(feature))`. The weights are hand-tuned, and every weight, ramp, window and threshold is in `detection/DetectionConfig.kt`. The alert fires if `p` reaches the **Sensitivity** setting: Low 85 %, Normal 70 %, High 50 %. Speed at impact is the last fix before the trigger, not the fastest of the last few seconds, so slowing for a turn doesn't look like a crash-sized speed drop.
 8. **Decision timing.** The verdict comes once the car has stayed stopped for 5 s, as soon as it is clearly driving on (20 km/h or more), or at most 15 s after the trigger.
@@ -38,11 +40,15 @@ Every candidate, fired or not, is saved on the phone with all its features and e
 
 ### Scenarios covered by tests (synthetic traces)
 
-These fire: frontal crash at 40 and 50 km/h (with or without mic, and with accelerometer only), rear impact, rollover, side impact while stopped at a light, a side impact in the middle of a turn (on Low), severe impact at 18 km/h, crash in a tunnel with no GPS after impact, and a phone thrown off its mount.
+These fire: frontal crash at 40 and 50 km/h (with or without mic, and with accelerometer only), rear impact, rollover, side impact while stopped at a light, a side impact in the middle of a turn (on Low), severe impact after slowing from 40 to 18 km/h, a side impact after a minute at a red light, a full roll at 60 km/h, crash in a tunnel with no GPS after impact, and a phone thrown off its mount.
 
 These never fire, on Low, Normal or High: a slow U-turn (15–25 km/h, 180° in 3–5 s), a **quick U-turn with a pause to check traffic while the phone tips, swivels and knocks its holder at 2.6–3.2 g** (the v0.1.0 false alarm, which fired even on Low), a U-turn with the phone sliding in the cupholder and 1.5–2 g bumps, a U-turn then parking at the kerb, a three-point turn, a roundabout, and a sharp turn then stopping.
 
-These don't fire: mild bump at 15 km/h, phone dropped while parked, phone dropped in a parked car, phone dropped while driving, phone tossed on the seat, pothole, speed bump followed by stopping at a signal, hard braking (doesn't even open a candidate), impact followed by driving on, slowing gradually long after an impact, and anything more than a minute after the last drive.
+These don't fire: mild bump at 15 km/h, phone dropped while parked, phone dropped in a parked car, phone dropped while driving, phone tossed on the seat, pothole, speed bump followed by stopping at a signal, hard braking (doesn't even open a candidate), impact followed by driving on, slowing gradually long after an impact, and anything more than 90 s after the last drive (3 min while Activity Recognition says vehicle), or in a trip that never reached 25 km/h.
+
+**On foot never fires, on any level:** running for a bus straight after a ride with the phone flipping in your hand and knocking your fingers at 3.5–4 g, sprinting with the phone in a pocket, the phone dropped while running (free fall, 9 g, tumble), jogging, and getting off and pocketing the phone (130° flip, 6.5 g knock) with a walk before it or steps after it.
+
+**Recorded false alarms.** All 12 alerts in a real exported log (Crash Guard 0.1.0 and the first v0.1.1 test build) are replayed through today's decision: none fires, on any level. They include running for a bus (6 Dec, 19:02) and getting off and pocketing the phone (6 Dec, 10:52).
 
 Every scenario runs three ways: at 400 Hz with GPS every second; at the **watch rates** (200 Hz accel, 100 Hz gyro, 2 s batches, adaptive GPS, burst after a 0.5 s delay); and at the **100 Hz floor** used on phones with a small sensor FIFO. All fire / no-fire results are the same at watch rates. For the frontal crash, the features and score at watch rates are checked against 400 Hz (score within 5 points). At the 100 Hz floor, the 8 ms phone drops on a hard floor no longer even open a candidate, which is still a no-alarm result.
 
@@ -93,7 +99,7 @@ Settings › Battery shows the live mode (sensor hub batching, or CPU kept awake
   A single 30 km/h jitter spike can't move a median, and GPS wandering round one spot covers no ground. If a bicycle was seen in the last 3 min, the bar is 35 km/h.
 - **Activity Recognition plus GPS.** Activity Recognition never starts a trip on its own. It must be sure (IN_VEHICLE at 85 % or more, or IN_VEHICLE in consecutive updates spanning a minute) *and* GPS must show at least 15 km/h over 120 m.
 
-**Walking veto.** If Activity Recognition said walking, on foot or running in the last 2 min, or the phone's **step detector** counted steps in the last minute, only a sustained 30 km/h can start a trip. Car Bluetooth and car mode are exempt. Every held-back start goes in the trip log with its reason (for example *steps in the last minute · 24 km/h median, need 30 km/h*).
+**Walking veto.** If Activity Recognition said walking, on foot or running in the last 2 min, or the phone's **step detector** counted steps in the last minute, only a sustained 30 km/h can start a trip. Car Bluetooth and car mode are exempt. Every held-back start goes in the trip log with its reason (for example *steps in the last minute · 24 km/h median, need 30 km/h*). During a trip, speed under 25 km/h while you're on foot (steps or walking/running) doesn't count as the trip still moving, so running for a bus after getting out lets Driving mode end.
 
 A vehicle hint (Activity Recognition ≥ 30 %, or speed ≥ 12 km/h) turns on a **GPS speed check**: high accuracy every 5 s, for up to 3 min, ending as soon as a trip starts. After one check, weak hints wait 5 min before the next. In tests, a real car start begins Driving mode about 40 s after pulling away. A bus starts once it's moving and you've stopped walking, which is allowed.
 
@@ -204,6 +210,7 @@ Ask each emergency contact to **star you / mark you as a favourite** and allow y
 ## Limitations
 
 - These are thresholds and weights tuned on synthetic traces. Real crashes, mounts and cars differ. Treat Sensitivity and the event log as your tuning tools.
+- **Low-speed and long-stop trade-off.** No alert unless the vehicle did 25 km/h or more in the last 90 s (3 min if Activity Recognition says vehicle). A crash in a trip that never got that fast, or a hit after more than 3 min standing still, won't alert. Below 25 km/h rotation and rollover don't count, and below 30 km/h a walking rhythm or steps veto the alert; very rough roads could in principle look like a gait at low speed.
 - The accelerometer saturates at about 8 to 16 g, which caps the peak and delta-v the app can see in severe crashes.
 - Detection only runs in Driving mode. It still uses GPS throughout the drive; on long trips keep the phone charging.
 - If auto trip launches Driving mode in the background, Android withholds the microphone, so the sound cue only works when you start Driving mode from the app.
