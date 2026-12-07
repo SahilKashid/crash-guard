@@ -356,6 +356,7 @@ object CrashDecision {
      * - Rotation, tilt, rollover and a speed drop only mean something when a vehicle was moving
      *   (≥ [DetectionConfig.vehicleKmh] at impact). Without that, they are a phone being handled,
      *   pocketed, dropped or swung, and lots of rotation ending upright is a tumble, never a crash.
+     * - A rollover needs vehicle speed at the trigger, and stopping from walking pace is not a speed drop.
      * - A genuine sharp impact (or a confirmed rollover at speed), backed by enough independent signals.
      */
     fun decide(f: CrashFeatures, cfg: DetectionConfig): Decision {
@@ -364,9 +365,18 @@ object CrashDecision {
         val moving = v >= cfg.vehicleKmh
         val tumble = !moving && f.rotationDeg >= cfg.tumbleRotationDeg && f.orientationDeg <= cfg.tumbleMaxTiltDeg
         val genuine = f.peakG >= sens.impactFloorG && f.jerkGps >= sens.jerkFloorGps
-        val rollover = moving && f.rotationDeg >= cfg.rolloverRotationDeg &&
+        // Speed when the event began (last fix before the trigger), not the fastest of the 10 s before:
+        // 55 km/h ten seconds ago and 7 km/h now is a car pulling in, not a car that rolled.
+        val atTrigger = f.speedAtImpactKmh ?: v
+        val atSpeed = !cfg.rolloverNeedsSpeedAtTrigger || atTrigger >= cfg.vehicleKmh
+        val rollover = moving && atSpeed && f.rotationDeg >= cfg.rolloverRotationDeg &&
             f.orientationDeg >= cfg.rolloverTiltDeg && (f.tiltNowDeg ?: f.orientationDeg) >= cfg.rolloverTiltDeg
-        val scored = if (moving) f else f.copy(rotationDeg = 0.0, orientationDeg = 0.0, speedDropFrac = null)
+        val slowDrop = (f.speedAtImpactKmh ?: v) < cfg.speedDropMinKmh
+        val scored = when {
+            !moving -> f.copy(rotationDeg = 0.0, orientationDeg = 0.0, speedDropFrac = null)
+            slowDrop -> f.copy(speedDropFrac = null)
+            else -> f
+        }
         val corroboration = listOf(
             (scored.speedDropFrac ?: 0.0) >= 0.5,
             f.stillAfterS >= 2.0,
@@ -380,13 +390,15 @@ object CrashDecision {
         val impactOk = genuine || rollover
         val backed = corroboration >= sens.minCorroboration || rollover
         val armed = f.gatePassed && f.onFoot == null && !tumble
-        val fire = armed && impactOk && backed && score.probability >= sens.fireProbability
+        // Driving on at speed afterwards means the car was not stopped by whatever happened to the phone.
+        val droveOn = f.movingAfterKmh != null && f.movingAfterKmh >= cfg.weights.movingAfter.ramp.hi
+        val fire = armed && !droveOn && impactOk && backed && score.probability >= sens.fireProbability
         val verdict = when {
             !f.gatePassed -> "not in a vehicle"
             f.onFoot != null -> "on foot (${f.onFoot})"
             tumble -> "phone tumbling, no vehicle speed"
             fire -> "fired"
-            f.movingAfterKmh != null && f.movingAfterKmh >= cfg.weights.movingAfter.ramp.hi -> "kept driving"
+            droveOn -> "kept driving"
             !impactOk -> if (f.turn >= 0.5) "turn, no impact" else "no sharp impact"
             !backed -> "not enough corroboration"
             else -> "below threshold"

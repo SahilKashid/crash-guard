@@ -92,6 +92,14 @@ data class DetectionConfig(
     // Rollover without an impact pulse: this much roll/pitch, and a tilt that persists.
     val rolloverRotationDeg: Double = 150.0,
     val rolloverTiltDeg: Double = 60.0,
+    /**
+     * A rollover happens at speed: the last fix before the trigger must still show vehicle speed
+     * ([vehicleKmh]). A car that had already slowed to a crawl is pulling in or parking, and the roll is the
+     * phone coming out of its mount. Without any fix, the fastest recent fix stands in.
+     */
+    val rolloverNeedsSpeedAtTrigger: Boolean = true,
+    /** Coming to a stop only counts as a crash-sized speed drop from at least this speed at the trigger. */
+    val speedDropMinKmh: Double = 12.0,
     val pressureBaselineFromMs: Long = -5_000,
     val pressureBaselineToMs: Long = -500,
     val pressureSpikeToMs: Long = 3_000,

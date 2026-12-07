@@ -565,4 +565,41 @@ open class ScenarioTest {
         assertEquals(s.why(), 1, s.fired.size)
         assertFalse(s.fired.single().features.tumble)
     }
+
+    // ---- 7 Dec: pulling in and lifting the phone out of its mount fired as a "rollover". ----
+
+    private fun Sim.pullIn(rollSeconds: Double) {
+        detector.onVehicle(true)
+        driveTo(55.0)
+        ramp(8.0, 8.0)                    // brakes for the turn into the car park…
+        turn(3.0, -40.0)                  // …turns in (120° of yaw)…
+        rotate(rollSeconds, 270.0, SIDE)  // …the phone comes out of its mount and tips over…
+        pulse(40.0, 2.8, SIDE)            // …knocked against the console (opens a candidate)…
+        speedKmh = 0.0; stopped(12.0)     // …and the car stops.
+    }
+
+    @Test
+    fun pullingInAndTakingThePhoneOutOfItsMountIsNotARollover() {
+        // On Low (the 3 g impact bar) nothing may fire. Normal and High keep their 2.5 g impact bar.
+        for (rollSeconds in listOf(0.6, 0.9)) {
+            val s = sim(Sensitivity.LOW)
+            s.pullIn(rollSeconds)
+            assertTrue("a candidate was judged", s.results.isNotEmpty())
+            assertTrue(s.why(), s.fired.isEmpty())
+            assertTrue(s.why(), s.results.none { it.features.confirmedRollover })
+        }
+    }
+
+    @Test
+    fun theSameRollWhileStillAtSpeedStillFires() {
+        val s = sim(Sensitivity.LOW)
+        s.detector.onVehicle(true)
+        s.driveTo(55.0)
+        s.pulse(60.0, 2.8, SIDE)          // below Low's 3 g impact bar: only the rollover exemption can fire
+        s.rotate(1.4, 120.0, FORWARD)     // ends on its roof: 168° of roll that is still there
+        s.speedKmh = 5.0; s.hold(1.0)
+        s.stopped(12.0)
+        assertEquals(s.why(), 1, s.fired.size)
+        assertTrue(s.fired.single().features.confirmedRollover)
+    }
 }
