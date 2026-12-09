@@ -75,7 +75,7 @@ class FieldReplayTest {
             val d = decide(today(busRun, gateOpen = true), s)
             assertFalse(s.label, d.fire)
             assertTrue(d.tumble)
-            assertEquals("phone tumbling, no vehicle speed", d.verdict)
+            assertEquals("phone handled, no vehicle speed", d.verdict)
             assertFalse(d.vehicleMoving)
         }
         val open = decide(today(busRun, gateOpen = true).copy(vehicleSpeedKmh = 14.9), Sensitivity.LOW)
@@ -105,7 +105,7 @@ class FieldReplayTest {
         // 55 km/h ten seconds earlier, 7 km/h at the trigger, 118° of yaw (turning in), then stopped: the gate was
         // open and the "vehicle speed" was the 10 s maximum, so a 159° roll with the tilt kept counted as a rollover.
         val f = today(parking)
-        assertTrue("the old rules called it a rollover", CrashDecision.decide(f, DetectionConfig(rolloverNeedsSpeedAtTrigger = false)).confirmedRollover)
+        assertTrue("the old rules called it a rollover", CrashDecision.decide(f, DetectionConfig(rolloverNeedsSpeedAtTrigger = false, rolloverMinPeakG = 0.0)).confirmedRollover)
         for (s in Sensitivity.entries) {
             val d = decide(f, s)
             assertFalse("${s.label}: ${d.verdict}", d.fire)
@@ -114,7 +114,7 @@ class FieldReplayTest {
             assertEquals("no sharp impact", d.verdict)
         }
         // A real roll from the same trace at speed is still a rollover.
-        assertTrue(decide(f.copy(speedAtImpactKmh = 55.0), Sensitivity.LOW).confirmedRollover)
+        assertTrue(decide(f.copy(speedAtImpactKmh = 55.0, peakG = 3.0), Sensitivity.LOW).confirmedRollover)
     }
 
     @Test

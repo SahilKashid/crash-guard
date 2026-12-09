@@ -51,7 +51,7 @@ data class CrashFeatures(
     val tiltNowDeg: Double? = null,
     /** Why the phone looked carried by someone on foot (gait, steps, Activity Recognition), or null. */
     val onFoot: String? = null,
-    /** Lots of rotation ending about where it started, with no vehicle speed: a phone tumbling in a hand or pocket. */
+    /** Half a turn or more of roll/pitch with no vehicle speed: a phone handled, dropped or tumbling. */
     val tumble: Boolean = false,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
@@ -363,13 +363,13 @@ object CrashDecision {
         val sens = cfg.sensitivity
         val v = f.vehicleSpeedKmh ?: f.speedAtImpactKmh ?: 0.0
         val moving = v >= cfg.vehicleKmh
-        val tumble = !moving && f.rotationDeg >= cfg.tumbleRotationDeg && f.orientationDeg <= cfg.tumbleMaxTiltDeg
+        val tumble = (!moving || (f.speedAtImpactKmh ?: v) < cfg.vehicleKmh) && f.rotationDeg >= cfg.tumbleRotationDeg
         val genuine = f.peakG >= sens.impactFloorG && f.jerkGps >= sens.jerkFloorGps
         // Speed when the event began (last fix before the trigger), not the fastest of the 10 s before:
         // 55 km/h ten seconds ago and 7 km/h now is a car pulling in, not a car that rolled.
         val atTrigger = f.speedAtImpactKmh ?: v
         val atSpeed = !cfg.rolloverNeedsSpeedAtTrigger || atTrigger >= cfg.vehicleKmh
-        val rollover = moving && atSpeed && f.rotationDeg >= cfg.rolloverRotationDeg &&
+        val rollover = moving && atSpeed && f.peakG >= cfg.rolloverMinPeakG && f.rotationDeg >= cfg.rolloverRotationDeg &&
             f.orientationDeg >= cfg.rolloverTiltDeg && (f.tiltNowDeg ?: f.orientationDeg) >= cfg.rolloverTiltDeg
         val slowDrop = (f.speedAtImpactKmh ?: v) < cfg.speedDropMinKmh
         val scored = when {
@@ -396,7 +396,7 @@ object CrashDecision {
         val verdict = when {
             !f.gatePassed -> "not in a vehicle"
             f.onFoot != null -> "on foot (${f.onFoot})"
-            tumble -> "phone tumbling, no vehicle speed"
+            tumble -> "phone handled, no vehicle speed"
             fire -> "fired"
             droveOn -> "kept driving"
             !impactOk -> if (f.turn >= 0.5) "turn, no impact" else "no sharp impact"

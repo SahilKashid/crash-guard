@@ -98,6 +98,8 @@ data class DetectionConfig(
      * phone coming out of its mount. Without any fix, the fastest recent fix stands in.
      */
     val rolloverNeedsSpeedAtTrigger: Boolean = true,
+    /** A rollover hits the ground: at least this peak (the level that opens an impact candidate). A 1.6 g phone flip is not one. */
+    val rolloverMinPeakG: Double = 2.5,
     /** Coming to a stop only counts as a crash-sized speed drop from at least this speed at the trigger. */
     val speedDropMinKmh: Double = 12.0,
     val pressureBaselineFromMs: Long = -5_000,
@@ -126,9 +128,10 @@ data class DetectionConfig(
     val stepsAfterMin: Int = 6,
     val arFootRecentMs: Long = 120_000,
     val onFootOverrideKmh: Double = 30.0,
-    // A phone tumbling in a hand or pocket: lots of rotation, ends up about as it started, no vehicle speed.
-    val tumbleRotationDeg: Double = 300.0,
-    val tumbleMaxTiltDeg: Double = 30.0,
+    // A phone handled, dropped or tumbling (hand, pocket, seat): this much roll/pitch with no vehicle speed
+    // (under [vehicleKmh] at the last fix before the trigger, or in the 10 s before). A car doesn't roll over at crawling pace, and a phone in a
+    // mount doesn't turn half over, so it is the phone, whatever tilt it ends at.
+    val tumbleRotationDeg: Double = 180.0,
     val inVehicleFreshMs: Long = 10 * 60_000,
     // Fixes come every 1-5 s with the battery-saving location plan, so look back far enough to find one.
     val speedAtImpactMaxAgeMs: Long = 6_000,

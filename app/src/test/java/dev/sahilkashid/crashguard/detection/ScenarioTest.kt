@@ -602,4 +602,19 @@ open class ScenarioTest {
         assertEquals(s.why(), 1, s.fired.size)
         assertTrue(s.fired.single().features.confirmedRollover)
     }
+
+    // ---- 9 Dec: the phone flipped over and knocked while the car crawled into a stop. ----
+
+    @Test
+    fun aPhoneFlippedAndKnockedWhileTheCarCrawlsNeverFires() {
+        forEachLevel("crawling, phone flipped and knocked") {
+            detector.onVehicle(true)
+            driveTo(45.0)
+            ramp(10.0, 8.0)
+            ramp(4.0, 2.0)                    // crawling into the space
+            rotate(0.8, 350.0, SIDE)          // the phone flips over (~280°)…
+            pulse(60.0, 5.5, SIDE)            // …and lands with a 5.5 g knock
+            speedKmh = 0.0; stopped(12.0)
+        }
+    }
 }
