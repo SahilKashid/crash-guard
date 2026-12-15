@@ -30,3 +30,11 @@ class TileLogicTest {
         assertEquals(TileTap.OPEN_APP, TileLogic.tap(running = false, fineLocation = false))
     }
 }
+
+class DrivingShortcutTest {
+    @Test
+    fun theShortcutLabelIsTheActionItWillTake() {
+        assertEquals("Start Driving mode", DrivingShortcut.label(running = false))
+        assertEquals("Stop Driving mode", DrivingShortcut.label(running = true))
+    }
+}

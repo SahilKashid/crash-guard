@@ -32,18 +32,8 @@ class DrivingTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val action = {
-            when (TileLogic.tap(DrivingService.running.value, fine)) {
-                TileTap.STOP -> DrivingService.stopByUser(this)
-                TileTap.START -> try {
-                    DrivingService.startByUser(this)
-                } catch (t: Exception) {
-                    TripLog.error(this, "Start from Quick Settings failed", t)
-                    openApp()
-                }
-                TileTap.OPEN_APP -> openApp()
-            }
+            if (!DrivingToggle.perform(this)) openApp()
             render()
         }
         if (isLocked) unlockAndRun(action) else action()

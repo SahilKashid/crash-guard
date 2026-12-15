@@ -52,6 +52,7 @@ import dev.sahilkashid.crashguard.power.SensorPlanner
 import dev.sahilkashid.crashguard.power.SensorRate
 import dev.sahilkashid.crashguard.trip.TripCoordinator
 import dev.sahilkashid.crashguard.trip.TripEvent
+import dev.sahilkashid.crashguard.tile.DrivingShortcut
 import dev.sahilkashid.crashguard.tile.DrivingTileService
 import dev.sahilkashid.crashguard.trip.TripLog
 import kotlinx.coroutines.CoroutineScope
@@ -159,7 +160,7 @@ class DrivingService : Service(), LocationListener {
             TripLog.log(this, "START", "Driving mode on (${if (auto) "auto trip" else "manual"}${if (intent == null) ", restarted by Android" else ""})")
             Notifications.cancel(this, Notifications.ID_TRIP_TAP)
             _running.value = true
-            DrivingTileService.refresh(this)
+            DrivingTileService.refresh(this); DrivingShortcut.update(this)
             _autoStarted.value = auto
             begin()
         } else if (!auto) {
@@ -598,7 +599,7 @@ class DrivingService : Service(), LocationListener {
         )
         val stageChanged = next.stage != _power.value.stage
         _power.value = next
-        if (stageChanged && started) DrivingTileService.refresh(this)
+        if (stageChanged && started) DrivingTileService.refresh(this); DrivingShortcut.update(this)
     }
 
     override fun onDestroy() {
@@ -629,7 +630,7 @@ class DrivingService : Service(), LocationListener {
         }
         io.shutdown()
         _running.value = false
-        DrivingTileService.refresh(this)
+        DrivingTileService.refresh(this); DrivingShortcut.update(this)
         _autoStarted.value = false
         _speedKmh.value = 0.0
         _detectorBusy.value = false

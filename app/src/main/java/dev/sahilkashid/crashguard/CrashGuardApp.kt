@@ -2,6 +2,7 @@ package dev.sahilkashid.crashguard
 
 import android.app.Application
 import dev.sahilkashid.crashguard.alert.Notifications
+import dev.sahilkashid.crashguard.tile.DrivingShortcut
 import dev.sahilkashid.crashguard.data.EventLog
 import dev.sahilkashid.crashguard.data.SettingsRepository
 import dev.sahilkashid.crashguard.trip.TripCoordinator
@@ -29,6 +30,7 @@ class CrashGuardApp : Application() {
         settings = SettingsRepository(this)
         events = EventLog(File(filesDir, "events.jsonl"))
         Notifications.ensureChannels(this)
+        DrivingShortcut.update(this)
         // v0.1.0 left a "Trip ended" note behind; nothing posts it any more.
         Notifications.cancel(this, Notifications.ID_TRIP_END)
         // Keep trip detection's copy of the setting in step with Settings (e.g. after Reset or a restore).
