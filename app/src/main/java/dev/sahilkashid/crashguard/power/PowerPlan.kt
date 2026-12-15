@@ -17,13 +17,20 @@ object PowerConfig {
     /** Watch rates. 200 Hz still resolves a 30 ms crash pulse with 6+ samples; tests run the scenarios at these rates. */
     const val ACCEL_WATCH_HZ = 200
     const val ACCEL_MIN_HZ = 100
-    const val GYRO_WATCH_HZ = 100
+    /** 50 Hz still resolves the roll/pitch of a rollover; the gyro is the hungriest of the three sensors. */
+    const val GYRO_WATCH_HZ = 50
     const val GYRO_MIN_HZ = 50
-    const val BARO_WATCH_HZ = 25
+    /** Pressure is only a corroborating spike over seconds. */
+    const val BARO_WATCH_HZ = 10
     const val BARO_MIN_HZ = 10
 
     /** The CPU sleeps this long between sensor batches. */
-    const val TARGET_LATENCY_MS = 2_000
+    /** While driving the hub holds samples this long, halving CPU wake-ups; a jolt still flushes at once into the burst. */
+    const val TARGET_LATENCY_MS = 4_000
+    /** Plugged in, power doesn't matter: the earlier, quicker settings. */
+    const val CHARGING_LATENCY_MS = 2_000
+    const val CHARGING_GYRO_HZ = 100
+    const val CHARGING_BARO_HZ = 25
     const val MIN_LATENCY_MS = 500
     /** Use at most this share of a FIFO, so a late wake-up doesn't overflow it. */
     const val FIFO_SHARE = 0.8
@@ -57,7 +64,7 @@ object SensorPlanner {
      * or streams unbatched when there is no FIFO. Never goes below [minHz]: an under-sampled crash
      * pulse would weaken detection, so batches get shorter instead.
      */
-    fun watch(caps: SensorCaps, desiredHz: Int, minHz: Int, sharedFifoSensors: Int = 3): SensorRate {
+    fun watch(caps: SensorCaps, desiredHz: Int, minHz: Int, sharedFifoSensors: Int = 3, targetLatencyMs: Int = PowerConfig.TARGET_LATENCY_MS): SensorRate {
         val maxHz = if (caps.minDelayUs > 0) 1_000_000 / caps.minDelayUs else desiredHz
         val top = minOf(desiredHz, maxHz).coerceAtLeast(1)
         val floor = minOf(minHz, top)
@@ -66,7 +73,7 @@ object SensorPlanner {
         fun fitMs(hz: Int) = (fifo * PowerConfig.FIFO_SHARE / hz * 1000).toInt()
         var hz = top
         while (true) {
-            if (fitMs(hz) >= PowerConfig.TARGET_LATENCY_MS) return SensorRate(hz, PowerConfig.TARGET_LATENCY_MS)
+            if (fitMs(hz) >= targetLatencyMs) return SensorRate(hz, targetLatencyMs)
             if (hz / 2 < floor) break
             hz /= 2
         }

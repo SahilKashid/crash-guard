@@ -4,7 +4,10 @@ Car crash detection for Android, built for the Samsung Galaxy S26 (Android 16). 
 
 > **Disclaimer: Crash Guard is not a certified safety or emergency device.** It is a personal, unaudited, sideloaded app. It can miss real crashes and raise false alarms. It depends on sensors, GPS, mobile signal, battery and Android permissions that can fail or be revoked. Its thresholds were tuned on synthetic sensor traces, not real crash data. Don't rely on it as your only way to get help, and never interact with it while driving.
 
-## Unreleased: test build (versionCode 10), next release v0.1.2
+## Unreleased: test build (versionCode 11), next release v0.1.2
+
+- **Battery while driving.** The gyro drops from 100 Hz to 50 Hz and the barometer from 25 Hz to 10 Hz while driving, and sensor batches stretch from 2 s to 4 s, so the processor wakes half as often. The accelerometer stays at 200 Hz. Plugged in, the quicker settings are kept (2 s batches, gyro 100 Hz, barometer 25 Hz). GPS intervals are unchanged: lengthening them broke crash scenarios in tests (the heading direction and a rollover at speed).
+
 
 - **Battery: less drain when the phone is still.** Location in Driving mode no longer waits for Activity Recognition to say STILL before pausing (that never happens indoors), so a parked or forgotten Driving mode kept high-accuracy GPS on every 2 s. Now the accelerometer alone decides: stopped and still for 1 min pauses location completely; stopped but being moved uses low-power (Wi-Fi/cell) location. While still for 30 s, sensor batches stretch from 2 s to up to 8 s, so the CPU wakes a quarter as often. Any motion brings everything back at once.
 - **Event log writes less.** Each candidate used to read and rewrite the whole log (up to ~350 KB). It now appends one line and only trims now and then.
@@ -67,13 +70,13 @@ These don't fire: mild bump at 15 km/h, phone dropped while parked, phone droppe
 
 **Recorded false alarms.** All 14 alerts in real exported logs (from 0.1.0, a pre-release test build and 0.1.1), plus three logged near misses, are replayed through the current decision, and **all 123 candidates logged by 0.1.1 and its test build (7–9 Dec) are replayed as well**: none fires, on any level. They include running for a bus (6 Dec, 19:02), getting off and pocketing the phone (6 Dec, 10:52), pulling into a parking spot and taking the phone out of its mount (7 Dec, 17:59) and the phone flipping over in a crawling car (9 Dec, 11:55).
 
-Every scenario runs three ways: at 400 Hz with GPS every second; at the **watch rates** (200 Hz accel, 100 Hz gyro, 2 s batches, adaptive GPS, burst after a 0.5 s delay); and at the **100 Hz floor** used on phones with a small sensor FIFO. All fire / no-fire results are the same at watch rates. For the frontal crash, the features and score at watch rates are checked against 400 Hz (score within 5 points). At the 100 Hz floor, the 8 ms phone drops on a hard floor no longer even open a candidate, which is still a no-alarm result.
+Every scenario runs three ways: at 400 Hz with GPS every second; at the **watch rates** (200 Hz accel, 50 Hz gyro, 10 Hz baro, 4 s batches, adaptive GPS, burst after a 0.5 s delay); and at the **100 Hz floor** used on phones with a small sensor FIFO. All fire / no-fire results are the same at watch rates. For the frontal crash, the features and score at watch rates are checked against 400 Hz (score within 5 points). At the 100 Hz floor, the 8 ms phone drops on a hard floor no longer even open a candidate, which is still a no-alarm result.
 
 ## Battery design
 
 The goal: as little battery as possible without weakening detection.
 
-- **Sensor hub batching.** Crash Guard uses the *wake-up* accelerometer and asks the sensor hub to hold samples for up to 2 s (`maxReportLatency`). The CPU sleeps and wakes about 30 times a minute to read a batch, instead of staying awake. It checks the FIFO size, and if the hub can't hold 2 s for all three sensors, it lowers the watch rate (never below 100 Hz accel / 50 Hz gyro / 10 Hz baro).
+- **Sensor hub batching.** Crash Guard uses the *wake-up* accelerometer and asks the sensor hub to hold samples for up to 4 s (`maxReportLatency`; 2 s while charging). The CPU sleeps and wakes about 15 times a minute to read a batch, instead of staying awake. It checks the FIFO size, and if the hub can't hold 2 s for all three sensors, it lowers the watch rate (never below 100 Hz accel / 50 Hz gyro / 10 Hz baro).
 - **No permanent wake lock.** Earlier debug builds held one all drive. This release takes a 30 s wake lock only during a candidate, alert or call chain, renewed while busy. Phones with no wake-up accelerometer or no FIFO fall back to the old always-awake mode (shown in Settings › Battery as *CPU kept awake*).
 - **Watch → burst.** A spike in the watch stream flushes the FIFO and adds a fastest-rate, unbatched listener until 5 s after the event ends. The 1.5 s before the trigger comes from the watch rate.
 - **Adaptive location.** 1 s during a burst, 2 s when speed is changing, 5 s at steady cruise, low-power location every 2 s when stopped. Paused entirely once the accelerometer has shown no motion for 1 min *and* speed is ~0 (or no fix is arriving). The passive provider (other apps' fixes) is always used for free. The passive provider (other apps' fixes) is always used for free.
@@ -90,6 +93,7 @@ The goal: as little battery as possible without weakening detection.
 | Sensor samples handled | ~1,000/s | ~325/s (burst only on a candidate) |
 | GPS fixes at cruise | 60/min | 12/min |
 | Rough drain while driving | ~8–12 %/hour | ~3–6 %/hour, mostly GPS |
+| Driving, test build 11 (estimate) | — | GPS unchanged and still the biggest part; sensors and CPU wake-ups lower, so a little less than above, perhaps ~2.5–5 %/hour |
 | Not driving, auto trip on | negligible (AR transitions) | well under 1 %/hour (AR updates, passive location, step detector; the trip watcher adds about nothing). Each GPS speed check costs up to 3 min of GPS. |
 | Driving mode left on while parked and still (estimate) | — | before test build 10: high-accuracy GPS every 2 s all the time, roughly 2–5 %/hour. From test build 10: location paused and 8 s batches, well under 1 %/hour |
 
@@ -252,4 +256,4 @@ The release build is minified with R8 and resource shrinking, and signed with th
 
 - applicationId: `dev.sahilkashid.crashguard`
 - minSdk 29, targetSdk 37
-- Latest release 0.1.1 (versionCode 7). 0.1.0 was versionCode 4; versionCodes 5–6 were pre-release test builds of 0.1.1. versionCodes 8–10 are test builds; the next release is 0.1.2.
+- Latest release 0.1.1 (versionCode 7). 0.1.0 was versionCode 4; versionCodes 5–6 were pre-release test builds of 0.1.1. versionCodes 8–11 are test builds; the next release is 0.1.2.

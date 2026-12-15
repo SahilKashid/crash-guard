@@ -8,16 +8,16 @@ import org.junit.Test
 
 class SensorPlannerTest {
     @Test
-    fun bigFifoGetsFullWatchRateAndTwoSecondBatches() {
+    fun bigFifoGetsFullWatchRateAndFourSecondBatches() {
         val r = SensorPlanner.watch(SensorCaps(fifoReserved = 3_000, fifoMax = 6_000, minDelayUs = 2_000, wakeUp = true), 200, 100)
-        assertEquals(SensorRate(200, 2_000), r)
+        assertEquals(SensorRate(200, 4_000), r)
         assertEquals(5_000, r.periodUs)
     }
 
     @Test
     fun smallFifoHalvesTheRateBeforeShorteningBatches() {
         // 300 events × 0.8 = 240: 200 Hz fits 1.2 s, 100 Hz fits 2.4 s.
-        assertEquals(SensorRate(100, 2_000), SensorPlanner.watch(SensorCaps(300, 300, 2_000, true), 200, 100))
+        assertEquals(SensorRate(100, 2_400), SensorPlanner.watch(SensorCaps(300, 300, 2_000, true), 200, 100))
     }
 
     @Test
@@ -35,8 +35,8 @@ class SensorPlannerTest {
     @Test
     fun sharedFifoIsSplitBetweenSensors() {
         // No reserved share: 3 sensors split 3,000 events.
-        assertEquals(SensorRate(200, 2_000), SensorPlanner.watch(SensorCaps(0, 3_000, 2_000, true), 200, 100))
-        assertEquals(SensorRate(100, 2_000), SensorPlanner.watch(SensorCaps(0, 900, 2_000, true), 200, 100))
+        assertEquals(SensorRate(200, 4_000), SensorPlanner.watch(SensorCaps(0, 3_000, 2_000, true), 200, 100))
+        assertEquals(SensorRate(100, 2_400), SensorPlanner.watch(SensorCaps(0, 900, 2_000, true), 200, 100))
     }
 
     @Test
@@ -122,7 +122,7 @@ class LocationPlanTest {
     fun idleBatchingIsLongerButFitsTheFifo() {
         val big = SensorCaps(fifoReserved = 3_000, fifoMax = 3_000, minDelayUs = 2_500, wakeUp = true)
         val watch = SensorPlanner.watch(big, 200, 100)
-        assertEquals(2_000, watch.latencyMs)
+        assertEquals(4_000, watch.latencyMs)
         assertEquals(8_000, IdlePlan.latencyMs(big, watch))
         val small = SensorCaps(fifoReserved = 300, fifoMax = 300, minDelayUs = 2_500, wakeUp = true)
         val w2 = SensorPlanner.watch(small, 200, 100)
@@ -152,5 +152,36 @@ class LocationPlanTest {
         val movingOff = LocationPlan.tier(listOf(0.0, 0.0), false, 0, imuMoving = true)
         assertEquals(LocationTier.LOW_POWER, movingOff)
         assertEquals(LocationTier.CHANGING, LocationPlan.tier(listOf(0.0, 12.0), false, 0, imuMoving = true))
+    }
+
+    // ---- Driving-mode power (versionCode 11) ----
+
+    @Test
+    fun drivingUsesSlowerGyroAndBarometerButTheSameAccelerometer() {
+        assertEquals(200, PowerConfig.ACCEL_WATCH_HZ)
+        assertEquals(50, PowerConfig.GYRO_WATCH_HZ)
+        assertEquals(10, PowerConfig.BARO_WATCH_HZ)
+        assertEquals(4_000, PowerConfig.TARGET_LATENCY_MS)
+    }
+
+    @Test
+    fun pluggedInKeepsTheQuickerSettings() {
+        val big = SensorCaps(fifoReserved = 3_000, fifoMax = 6_000, minDelayUs = 2_000, wakeUp = true)
+        assertEquals(SensorRate(200, 2_000), SensorPlanner.watch(big, 200, 100, targetLatencyMs = PowerConfig.CHARGING_LATENCY_MS))
+        assertEquals(100, PowerConfig.CHARGING_GYRO_HZ)
+        assertEquals(25, PowerConfig.CHARGING_BARO_HZ)
+    }
+
+    @Test
+    fun gpsStaysFreshEnoughForTheSpeedRules() {
+        // Speed at impact accepts a fix up to 6 s old, and two vehicle-speed fixes may be 15 s apart.
+        val cfg = dev.sahilkashid.crashguard.detection.DetectionConfig()
+        for (tier in listOf(LocationTier.BURST, LocationTier.CHANGING, LocationTier.CRUISE, LocationTier.LOW_POWER)) {
+            assertTrue("$tier ${tier.intervalMs}", tier.intervalMs <= cfg.speedAtImpactMaxAgeMs)
+        }
+        assertEquals(5_000, LocationTier.CRUISE.intervalMs)
+        assertEquals(LocationTier.BURST, LocationPlan.tier(listOf(50.0, 20.0), burst = true))
+        assertEquals(LocationTier.CHANGING, LocationPlan.tier(listOf(50.0, 30.0), burst = false))
+        assertEquals(LocationTier.CRUISE, LocationPlan.tier(listOf(50.0, 51.0), burst = false))
     }
 }

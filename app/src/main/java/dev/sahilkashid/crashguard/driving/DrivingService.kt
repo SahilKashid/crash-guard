@@ -204,9 +204,10 @@ class DrivingService : Service(), LocationListener {
 
     @SuppressLint("WakelockTimeout")
     private fun begin() {
-        planSensors()
         lastImuMotionNs = SystemClock.elapsedRealtimeNanos()
-        if (mode.holdsCpu) {
+        registerCharging()
+        planSensors()
+        if (mode.holdsCpu && cpuLock == null) {
             // Compatibility: without a wake-up accelerometer (or a FIFO), sensors stop while the CPU sleeps.
             cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CrashGuard:compat").apply { setReferenceCounted(false); acquire() }
         }
@@ -257,13 +258,42 @@ class DrivingService : Service(), LocationListener {
     /** Prefer wake-up variants: their batches wake the CPU when due, so it can sleep in between. */
     private fun pick(type: Int, desiredHz: Int, minHz: Int): Picked? {
         val s = sm.getDefaultSensor(type, true) ?: sm.getDefaultSensor(type) ?: return null
-        return Picked(s, SensorPlanner.watch(caps(s), desiredHz, minHz))
+        val latency = if (charging) PowerConfig.CHARGING_LATENCY_MS else PowerConfig.TARGET_LATENCY_MS
+        return Picked(s, SensorPlanner.watch(caps(s), desiredHz, minHz, targetLatencyMs = latency))
+    }
+
+    private var charging = false
+    private var chargingReceiver: BroadcastReceiver? = null
+
+    private fun pluggedIn(): Boolean = try {
+        val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        (i?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+    } catch (_: Exception) { false }
+
+    /** Plugged in: quicker settings (2 s batches, gyro 100 Hz, baro 25 Hz). Unplugged: the low-power ones. */
+    private fun registerCharging() {
+        charging = pluggedIn()
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val now = pluggedIn()
+                handler.post {
+                    if (now == charging || !started) return@post
+                    charging = now
+                    try { sm.unregisterListener(watchListener) } catch (_: Exception) {}
+                    planSensors()
+                    registerWatch()
+                }
+            }
+        }
+        val f = IntentFilter().apply { addAction(Intent.ACTION_POWER_CONNECTED); addAction(Intent.ACTION_POWER_DISCONNECTED) }
+        ContextCompat.registerReceiver(this, r, f, ContextCompat.RECEIVER_NOT_EXPORTED)
+        chargingReceiver = r
     }
 
     private fun planSensors() {
         accel = pick(Sensor.TYPE_ACCELEROMETER, PowerConfig.ACCEL_WATCH_HZ, PowerConfig.ACCEL_MIN_HZ)
-        gyro = pick(Sensor.TYPE_GYROSCOPE, PowerConfig.GYRO_WATCH_HZ, PowerConfig.GYRO_MIN_HZ)
-        baro = pick(Sensor.TYPE_PRESSURE, PowerConfig.BARO_WATCH_HZ, PowerConfig.BARO_MIN_HZ)
+        gyro = pick(Sensor.TYPE_GYROSCOPE, if (charging) PowerConfig.CHARGING_GYRO_HZ else PowerConfig.GYRO_WATCH_HZ, PowerConfig.GYRO_MIN_HZ)
+        baro = pick(Sensor.TYPE_PRESSURE, if (charging) PowerConfig.CHARGING_BARO_HZ else PowerConfig.BARO_WATCH_HZ, PowerConfig.BARO_MIN_HZ)
         mode = accel?.let { SensorPlanner.mode(it.rate, it.sensor.isWakeUpSensor) } ?: PowerMode.STREAMING
         _sensors.value = listOfNotNull(accel, gyro, baro).map { it.sensor.stringType }
     }
@@ -580,6 +610,7 @@ class DrivingService : Service(), LocationListener {
         removeActiveLocation()
         try { getSystemService(LocationManager::class.java).removeUpdates(passiveListener) } catch (_: Exception) {}
         carModeReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
+        chargingReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
         handler.removeCallbacksAndMessages(null)
         thread.quitSafely()
         cpuLock?.let { if (it.isHeld) it.release() }
