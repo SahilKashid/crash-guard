@@ -4,7 +4,11 @@ Car crash detection for Android, built for the Samsung Galaxy S26 (Android 16). 
 
 > **Disclaimer: Crash Guard is not a certified safety or emergency device.** It is a personal, unaudited, sideloaded app. It can miss real crashes and raise false alarms. It depends on sensors, GPS, mobile signal, battery and Android permissions that can fail or be revoked. Its thresholds were tuned on synthetic sensor traces, not real crash data. Don't rely on it as your only way to get help, and never interact with it while driving.
 
-## Unreleased: test build (versionCode 9), next release v0.1.2
+## Unreleased: test build (versionCode 10), next release v0.1.2
+
+- **Battery: less drain when the phone is still.** Location in Driving mode no longer waits for Activity Recognition to say STILL before pausing (that never happens indoors), so a parked or forgotten Driving mode kept high-accuracy GPS on every 2 s. Now the accelerometer alone decides: stopped and still for 1 min pauses location completely; stopped but being moved uses low-power (Wi-Fi/cell) location. While still for 30 s, sensor batches stretch from 2 s to up to 8 s, so the CPU wakes a quarter as often. Any motion brings everything back at once.
+- **Event log writes less.** Each candidate used to read and rewrite the whole log (up to ~350 KB). It now appends one line and only trims now and then.
+
 
 - **Pulling in and lifting the phone out of its mount is no longer a "rollover".** On 7 Dec, 0.1.1 fired on Low after 55 km/h slowed to 7 km/h to turn into a parking spot: the phone came off its mount (159° of roll, tilt kept) with a 2.1 g knock and the car stopped. The rollover exemption used the *fastest* speed in the 10 s before, which still read 55 km/h. A rollover now needs vehicle speed (25 km/h) at the **last fix before the trigger**, and stopping from under 12 km/h no longer counts as a crash-sized speed drop.
 - **A phone flipped over and knocked while the car crawls is not a crash.** On 9 Dec, 0.1.1 (versionCode 8) fired on Low at 11:55 IST: a 5.5 g knock at 1.5 km/h, with the phone flipped about 276° and ending upside-down, six seconds after another flip with three knocks. Everything else passed: the vehicle gate (he had just driven), a genuine sharp impact, three corroborating signals. Now half a turn (180°) or more of roll/pitch with no vehicle speed (under 25 km/h at the last fix before the trigger) is a **handled phone** and never fires, whatever tilt it ends at (before, it had to end upright and turn 300° or more). A rollover also needs a real hit of at least 2.5 g.
@@ -72,8 +76,9 @@ The goal: as little battery as possible without weakening detection.
 - **Sensor hub batching.** Crash Guard uses the *wake-up* accelerometer and asks the sensor hub to hold samples for up to 2 s (`maxReportLatency`). The CPU sleeps and wakes about 30 times a minute to read a batch, instead of staying awake. It checks the FIFO size, and if the hub can't hold 2 s for all three sensors, it lowers the watch rate (never below 100 Hz accel / 50 Hz gyro / 10 Hz baro).
 - **No permanent wake lock.** Earlier debug builds held one all drive. This release takes a 30 s wake lock only during a candidate, alert or call chain, renewed while busy. Phones with no wake-up accelerometer or no FIFO fall back to the old always-awake mode (shown in Settings › Battery as *CPU kept awake*).
 - **Watch → burst.** A spike in the watch stream flushes the FIFO and adds a fastest-rate, unbatched listener until 5 s after the event ends. The 1.5 s before the trigger comes from the watch rate.
-- **Adaptive location.** 1 s during a burst, 2 s when speed is changing or stopped, 5 s at steady cruise. Paused entirely when Activity Recognition says STILL for 2 min *and* speed is ~0 *and* the accelerometer shows no motion. The passive provider (other apps' fixes) is always used for free.
+- **Adaptive location.** 1 s during a burst, 2 s when speed is changing, 5 s at steady cruise, low-power location every 2 s when stopped. Paused entirely once the accelerometer has shown no motion for 1 min *and* speed is ~0 (or no fix is arriving). The passive provider (other apps' fixes) is always used for free. The passive provider (other apps' fixes) is always used for free.
 - **Mic off by default.** If you turn it on, it records loudness continuously, because the bang happens at the moment of impact and can't be captured afterwards.
+- **Two stages while Driving mode is on.** *Vehicle*: full detection, as before. *Idle*: the phone has been still, location is paused and sensor batches are longer. Motion switches back to vehicle mode straight away, so detection is not delayed when a drive resumes; a crash into a parked, still car is still seen by the accelerometer at the watch rate.
 - **No polling.** A 1 s timer runs only during a burst. The UI stops collecting state when the app is in the background.
 - **Auto trip detection** uses Activity Recognition, passive location and the step detector, which cost almost nothing while you're not driving. A short GPS speed check runs only on a vehicle hint.
 
@@ -86,6 +91,7 @@ The goal: as little battery as possible without weakening detection.
 | GPS fixes at cruise | 60/min | 12/min |
 | Rough drain while driving | ~8–12 %/hour | ~3–6 %/hour, mostly GPS |
 | Not driving, auto trip on | negligible (AR transitions) | well under 1 %/hour (AR updates, passive location, step detector; the trip watcher adds about nothing). Each GPS speed check costs up to 3 min of GPS. |
+| Driving mode left on while parked and still (estimate) | — | before test build 10: high-accuracy GPS every 2 s all the time, roughly 2–5 %/hour. From test build 10: location paused and 8 s batches, well under 1 %/hour |
 
 Settings › Battery shows the live mode (sensor hub batching, or CPU kept awake), the watch rates and the location tier.
 
@@ -246,4 +252,4 @@ The release build is minified with R8 and resource shrinking, and signed with th
 
 - applicationId: `dev.sahilkashid.crashguard`
 - minSdk 29, targetSdk 37
-- Latest release 0.1.1 (versionCode 7). 0.1.0 was versionCode 4; versionCodes 5–6 were pre-release test builds of 0.1.1. versionCodes 8–9 are test builds; the next release is 0.1.2.
+- Latest release 0.1.1 (versionCode 7). 0.1.0 was versionCode 4; versionCodes 5–6 were pre-release test builds of 0.1.1. versionCodes 8–10 are test builds; the next release is 0.1.2.

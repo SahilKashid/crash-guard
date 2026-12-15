@@ -85,14 +85,17 @@ class LocationPlanTest {
         assertEquals(LocationTier.CRUISE, LocationPlan.tier(listOf(80.0, 81.0), burst = false))
         assertEquals(LocationTier.CHANGING, LocationPlan.tier(listOf(40.0, 30.0), burst = false))
         assertEquals(LocationTier.CHANGING, LocationPlan.tier(listOf(30.0), burst = false))
-        assertEquals(LocationTier.STOPPED, LocationPlan.tier(listOf(0.0, 0.0), burst = false))
+        assertEquals(LocationTier.LOW_POWER, LocationPlan.tier(listOf(0.0, 0.0), burst = false))
     }
 
     @Test
-    fun pausesOnlyWhenStillForTwoMinutesWithNoMotion() {
-        assertEquals(LocationTier.PAUSED, LocationPlan.tier(listOf(0.0, 0.0), false, stillForMs = 120_000))
-        assertEquals(LocationTier.STOPPED, LocationPlan.tier(listOf(0.0, 0.0), false, stillForMs = 60_000))
-        assertEquals(LocationTier.STOPPED, LocationPlan.tier(listOf(0.0, 0.0), false, stillForMs = 300_000, imuMoving = true))
+    fun pausesOnlyWhenStillForAMinuteWithNoMotion() {
+        assertEquals(LocationTier.PAUSED, LocationPlan.tier(listOf(0.0, 0.0), false, stillForMs = 60_000))
+        assertEquals(LocationTier.LOW_POWER, LocationPlan.tier(listOf(0.0, 0.0), false, stillForMs = 30_000))
+        assertEquals(LocationTier.LOW_POWER, LocationPlan.tier(listOf(0.0, 0.0), false, stillForMs = 300_000, imuMoving = true))
+        // No fix at all (parked indoors, GPS lost) counts as stopped.
+        assertEquals(LocationTier.PAUSED, LocationPlan.tier(emptyList(), false, stillForMs = 90_000))
+        assertEquals(LocationTier.CHANGING, LocationPlan.tier(emptyList(), false, stillForMs = 10_000))
         assertEquals(LocationTier.CRUISE, LocationPlan.tier(listOf(40.0, 40.0), false, stillForMs = 300_000))
         assertEquals(LocationTier.BURST, LocationPlan.tier(listOf(0.0, 0.0), true, stillForMs = 300_000))
     }
@@ -103,5 +106,51 @@ class LocationPlanTest {
         val l = PowerStatus(PowerMode.HUB, 200, 100, 25, 2_000, false, LocationTier.CRUISE, false).lines()
         assertTrue(l.toString(), l[1] == "Accel 200 Hz · gyro 100 Hz · baro 25 Hz · 2.0 s batches")
         assertTrue(l.last() == "Mic off")
+    }
+
+    // ---- Mode switching: vehicle ↔ idle ----
+
+    @Test
+    fun idleOnlyAfterHalfAMinuteStillAndNeverDuringACandidate() {
+        assertTrue(!IdlePlan.idle(stillForMs = 10_000, imuMoving = false, busy = false))
+        assertTrue(IdlePlan.idle(stillForMs = 30_000, imuMoving = false, busy = false))
+        assertTrue(!IdlePlan.idle(stillForMs = 300_000, imuMoving = true, busy = false))
+        assertTrue(!IdlePlan.idle(stillForMs = 300_000, imuMoving = false, busy = true))
+    }
+
+    @Test
+    fun idleBatchingIsLongerButFitsTheFifo() {
+        val big = SensorCaps(fifoReserved = 3_000, fifoMax = 3_000, minDelayUs = 2_500, wakeUp = true)
+        val watch = SensorPlanner.watch(big, 200, 100)
+        assertEquals(2_000, watch.latencyMs)
+        assertEquals(8_000, IdlePlan.latencyMs(big, watch))
+        val small = SensorCaps(fifoReserved = 300, fifoMax = 300, minDelayUs = 2_500, wakeUp = true)
+        val w2 = SensorPlanner.watch(small, 200, 100)
+        val idle = IdlePlan.latencyMs(small, w2)
+        assertTrue("$idle", idle >= w2.latencyMs && idle <= 8_000)
+        assertTrue(idle * w2.hz / 1000 <= 300 * 0.8 + 1)
+        val none = SensorCaps(fifoReserved = 0, fifoMax = 0, minDelayUs = 2_500, wakeUp = false)
+        val w3 = SensorPlanner.watch(none, 200, 100)
+        assertEquals(w3.latencyMs, IdlePlan.latencyMs(none, w3))
+    }
+
+    @Test
+    fun stagesFollowTheLocationTier() {
+        assertEquals(DriveStage.IDLE, LocationPlan.stage(LocationTier.PAUSED))
+        assertEquals(DriveStage.VEHICLE, LocationPlan.stage(LocationTier.CRUISE))
+        assertEquals(DriveStage.VEHICLE, LocationPlan.stage(LocationTier.LOW_POWER))
+        assertTrue(!LocationTier.LOW_POWER.highAccuracy && LocationTier.CRUISE.highAccuracy)
+    }
+
+    @Test
+    fun aParkThenDriveAgainSwitchesModes() {
+        // Driving, stop, sit still: vehicle → low power → paused (idle). Motion resumes: back to vehicle.
+        assertEquals(LocationTier.CRUISE, LocationPlan.tier(listOf(40.0, 41.0), false, 0))
+        assertEquals(LocationTier.LOW_POWER, LocationPlan.tier(listOf(0.0, 0.0), false, 5_000))
+        val parked = LocationPlan.tier(listOf(0.0, 0.0), false, 61_000)
+        assertEquals(DriveStage.IDLE, LocationPlan.stage(parked))
+        val movingOff = LocationPlan.tier(listOf(0.0, 0.0), false, 0, imuMoving = true)
+        assertEquals(LocationTier.LOW_POWER, movingOff)
+        assertEquals(LocationTier.CHANGING, LocationPlan.tier(listOf(0.0, 12.0), false, 0, imuMoving = true))
     }
 }

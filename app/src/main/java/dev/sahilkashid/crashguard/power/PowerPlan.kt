@@ -33,8 +33,12 @@ object PowerConfig {
     /** Short wake lock while a candidate is open, renewed while it stays open. */
     const val CANDIDATE_WAKE_MS = 30_000L
 
-    /** Location pauses after the phone has been still (AR STILL, ~0 km/h, no IMU motion) this long. */
-    const val LOCATION_PAUSE_AFTER_STILL_MS = 120_000L
+    /**
+     * Location pauses once the phone has been still this long (no IMU motion, and GPS near zero or
+     * no fix at all) while Driving mode is on. It used to need Activity Recognition to say STILL too,
+     * which never comes indoors, so a parked phone kept high-accuracy GPS running every 2 s.
+     */
+    const val LOCATION_PAUSE_AFTER_STILL_MS = 60_000L
     const val IMU_MOVING_STD_G = 0.05
     const val SPEED_CHANGE_KMH = 4.0
     const val STOPPED_KMH = 3.0
@@ -102,32 +106,62 @@ class BurstController(private val holdMs: Long = PowerConfig.BURST_HOLD_MS) {
     }
 }
 
-enum class LocationTier(val intervalMs: Long, val label: String) {
+enum class LocationTier(val intervalMs: Long, val label: String, val highAccuracy: Boolean = true) {
     BURST(1_000, "every 1 s · after a jolt"),
     CHANGING(2_000, "every 2 s · speed changing"),
     CRUISE(5_000, "every 5 s · cruising"),
-    STOPPED(2_000, "every 2 s · stopped, ready to move off"),
-    PAUSED(0, "paused · phone still"),
+    /** Stopped but the phone is being moved (in hand, walking): Wi-Fi/cell location is enough. */
+    LOW_POWER(2_000, "every 2 s · low power, stopped", highAccuracy = false),
+    /** Stopped and still: no location at all until the accelerometer feels motion. */
+    PAUSED(0, "paused · phone still", highAccuracy = false),
+}
+
+/** Vehicle ↔ idle while Driving mode is on. */
+enum class DriveStage(val label: String) {
+    VEHICLE("Vehicle · full detection"),
+    IDLE("Idle · phone still, sensors batched longer, location paused"),
 }
 
 object LocationPlan {
     /**
-     * [recentKmh] is newest last. [stillForMs] is how long Activity Recognition has said STILL while the
-     * speed stayed near zero; [imuMoving] is true when the accelerometer shows motion.
+     * [recentKmh] is newest last. [stillForMs] is how long the accelerometer has shown no motion;
+     * [imuMoving] is true when it shows motion.
      */
     fun tier(recentKmh: List<Double>, burst: Boolean, stillForMs: Long = 0, imuMoving: Boolean = false): LocationTier {
         if (burst) return LocationTier.BURST
         val last = recentKmh.lastOrNull()
-        if (!imuMoving && stillForMs >= PowerConfig.LOCATION_PAUSE_AFTER_STILL_MS && (last == null || last <= PowerConfig.STOPPED_KMH)) {
-            return LocationTier.PAUSED
-        }
+        val nearZero = last == null || last <= PowerConfig.STOPPED_KMH
+        if (!imuMoving && nearZero && stillForMs >= PowerConfig.LOCATION_PAUSE_AFTER_STILL_MS) return LocationTier.PAUSED
         if (recentKmh.size < 2) return LocationTier.CHANGING
         val prev = recentKmh[recentKmh.size - 2]
         return when {
             abs(last!! - prev) >= PowerConfig.SPEED_CHANGE_KMH -> LocationTier.CHANGING
-            last <= PowerConfig.STOPPED_KMH -> LocationTier.STOPPED
+            last <= PowerConfig.STOPPED_KMH -> LocationTier.LOW_POWER
             else -> LocationTier.CRUISE
         }
+    }
+
+    fun stage(tier: LocationTier): DriveStage = if (tier == LocationTier.PAUSED) DriveStage.IDLE else DriveStage.VEHICLE
+}
+
+/**
+ * Idle sensor batching. While the phone is still, nothing needs a quick look at the sensors, so the
+ * hub may hold samples up to [IDLE_LATENCY_MS]; the CPU wakes a quarter as often. Any motion, or a
+ * candidate, goes back to the watch latency at once (the accelerometer's batch wakes the CPU).
+ */
+object IdlePlan {
+    const val IDLE_LATENCY_MS = 8_000
+    /** Motion must be absent this long before idle batching starts. */
+    const val IDLE_AFTER_STILL_MS = 30_000L
+
+    fun idle(stillForMs: Long, imuMoving: Boolean, busy: Boolean) = !busy && !imuMoving && stillForMs >= IDLE_AFTER_STILL_MS
+
+    /** Latency for [rate] while idle: as long as the FIFO holds at this rate, capped at [IDLE_LATENCY_MS]. */
+    fun latencyMs(caps: SensorCaps, rate: SensorRate, sharedFifoSensors: Int = 3): Int {
+        val fifo = if (caps.fifoReserved > 0) caps.fifoReserved else caps.fifoMax / sharedFifoSensors.coerceAtLeast(1)
+        if (fifo <= 0 || !rate.batched) return rate.latencyMs
+        val fit = (fifo * PowerConfig.FIFO_SHARE / rate.hz * 1000).toInt()
+        return maxOf(rate.latencyMs, minOf(IDLE_LATENCY_MS, fit))
     }
 }
 
@@ -141,6 +175,7 @@ data class PowerStatus(
     val burst: Boolean = false,
     val location: LocationTier? = null,
     val mic: Boolean = false,
+    val stage: DriveStage? = null,
 ) {
     fun lines(): List<String> {
         val m = mode ?: return listOf("Driving mode off")
@@ -151,6 +186,7 @@ data class PowerStatus(
             append(if (batchMs > 0) " · ${"%.1f".format(java.util.Locale.US, batchMs / 1000.0)} s batches" else " · unbatched")
         }
         return listOfNotNull(
+            stage?.label,
             if (burst) "Burst · full rate while a jolt is checked" else m.label,
             sensors,
             location?.let { "Location ${it.label}" },

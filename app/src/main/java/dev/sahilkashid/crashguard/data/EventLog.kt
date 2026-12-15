@@ -80,28 +80,52 @@ object EventCodec {
 
 /** Newest-last JSON-lines file, capped at [cap] records. Local only. */
 class EventLog(private val file: File, private val cap: Int = 300) {
+    private companion object { const val TRIM_SLACK = 50 }
+
     private val lock = Any()
     private val _version = MutableStateFlow(0)
     val version: StateFlow<Int> = _version
 
+    private var count = -1
+
+    /**
+     * Appends one line. It used to read the whole file and rewrite it (up to 300 records, ~350 KB)
+     * for every candidate; now it only rewrites when the cap is passed, about once per 50 candidates.
+     */
     fun append(record: EventRecord) = synchronized(lock) {
-        val lines = if (file.exists()) file.readLines().filter { it.isNotBlank() }.toMutableList() else mutableListOf()
-        lines += EventCodec.toJson(record).toString()
-        val kept = if (lines.size > cap) lines.takeLast(cap) else lines
         file.parentFile?.mkdirs()
-        val tmp = File(file.path + ".tmp")
-        tmp.writeText(kept.joinToString("\n", postfix = "\n"))
-        tmp.renameTo(file)
+        if (count < 0) count = if (file.exists()) file.readLines().count { it.isNotBlank() } else 0
+        val line = EventCodec.toJson(record).toString()
+        if (count > 0 && file.exists() && !file.readTailNewline()) file.appendText("\n")
+        file.appendText(line + "\n")
+        count++
+        if (count > cap + TRIM_SLACK) {
+            val kept = file.readLines().filter { it.isNotBlank() }.takeLast(cap)
+            val tmp = File(file.path + ".tmp")
+            tmp.writeText(kept.joinToString("\n", postfix = "\n"))
+            tmp.renameTo(file)
+            count = kept.size
+        }
         _version.value++
+    }
+
+    private fun File.readTailNewline(): Boolean = try {
+        java.io.RandomAccessFile(this, "r").use { r ->
+            if (r.length() == 0L) true else { r.seek(r.length() - 1); r.read() == '\n'.code }
+        }
+    } catch (_: Exception) {
+        true
     }
 
     /** Newest first. */
     fun read(): List<EventRecord> = synchronized(lock) {
-        if (!file.exists()) emptyList() else file.readLines().mapNotNull { if (it.isBlank()) null else EventCodec.fromJson(it) }.reversed()
+        if (!file.exists()) emptyList() else file.readLines().filter { it.isNotBlank() }.takeLast(cap)
+            .mapNotNull { EventCodec.fromJson(it) }.reversed()
     }
 
     fun clear() = synchronized(lock) {
         file.delete()
+        count = 0
         _version.value++
     }
 

@@ -41,6 +41,7 @@ import dev.sahilkashid.crashguard.detection.CandidateResult
 import dev.sahilkashid.crashguard.detection.CrashDetector
 import dev.sahilkashid.crashguard.detection.DetectionConfig
 import dev.sahilkashid.crashguard.power.BurstController
+import dev.sahilkashid.crashguard.power.IdlePlan
 import dev.sahilkashid.crashguard.power.LocationPlan
 import dev.sahilkashid.crashguard.power.LocationTier
 import dev.sahilkashid.crashguard.power.PowerConfig
@@ -105,6 +106,11 @@ class DrivingService : Service(), LocationListener {
     private var lastFixNs = -1L
     private var imuMoving = true
     private var lastMotionCheckNs = 0L
+    /** Sensor time the accelerometer last showed motion (or the start), for idle and the location pause. */
+    private var lastImuMotionNs = 0L
+    private var lastFixAtNs = -1L
+    private var idleSensors = false
+    private var lastStageCheckNs = 0L
     private var lastTripSpeedMs = 0L
     private var lastTripMoving: Boolean? = null
     private var lastAccuracyM: Float? = null
@@ -199,6 +205,7 @@ class DrivingService : Service(), LocationListener {
     @SuppressLint("WakelockTimeout")
     private fun begin() {
         planSensors()
+        lastImuMotionNs = SystemClock.elapsedRealtimeNanos()
         if (mode.holdsCpu) {
             // Compatibility: without a wake-up accelerometer (or a FIFO), sensors stop while the CPU sleeps.
             cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CrashGuard:compat").apply { setReferenceCounted(false); acquire() }
@@ -228,7 +235,6 @@ class DrivingService : Service(), LocationListener {
                 handler.post { detector.onFoot(t) }
             }
         }
-        scope.launch { VehicleContext.stillSinceMs.collect { handler.post { evaluateLocation() } } }
         scope.launch {
             var wasActive = false
             AlertController.state.collect { st ->
@@ -264,7 +270,8 @@ class DrivingService : Service(), LocationListener {
 
     private fun registerWatch() {
         for (p in listOfNotNull(accel, gyro, baro)) {
-            sm.registerListener(watchListener, p.sensor, p.rate.periodUs, p.rate.latencyUs, handler)
+            val latencyMs = if (idleSensors) IdlePlan.latencyMs(caps(p.sensor), p.rate) else p.rate.latencyMs
+            sm.registerListener(watchListener, p.sensor, p.rate.periodUs, latencyMs * 1_000, handler)
         }
         publishStatus()
     }
@@ -289,6 +296,13 @@ class DrivingService : Service(), LocationListener {
         if (!burstRegistered) return
         burstRegistered = false
         sm.unregisterListener(burstListener)
+        // The watch listeners may have been left at the other batching length during the burst.
+        val idle = IdlePlan.idle(stillForMs(SystemClock.elapsedRealtimeNanos()), imuMoving, false)
+        if (idle != idleSensors) {
+            idleSensors = idle
+            try { sm.unregisterListener(watchListener) } catch (_: Exception) {}
+            registerWatch()
+        }
         publishStatus()
     }
 
@@ -329,9 +343,34 @@ class DrivingService : Service(), LocationListener {
             if (event.timestamp - lastMotionCheckNs >= 2_000_000_000L) {
                 lastMotionCheckNs = event.timestamp
                 val moving = (detector.recentMotionStdG() ?: 1.0) > PowerConfig.IMU_MOVING_STD_G
-                if (moving != imuMoving) { imuMoving = moving; evaluateLocation() }
+                if (moving) lastImuMotionNs = event.timestamp
+                if (moving != imuMoving) {
+                    imuMoving = moving
+                    evaluateLocation()
+                }
+                updateIdleSensors()
+            }
+            if (event.timestamp - lastStageCheckNs >= 15_000_000_000L) {
+                // Stillness grows with time even when nothing changes: re-check now and then.
+                lastStageCheckNs = event.timestamp
+                evaluateLocation()
+                updateIdleSensors()
             }
         }
+    }
+
+    private fun stillForMs(nowNs: Long) = (nowNs - lastImuMotionNs) / 1_000_000
+
+    /** Longer sensor batches while the phone is still; back to the watch latency as soon as it moves. */
+    private fun updateIdleSensors() {
+        val idle = IdlePlan.idle(stillForMs(lastMotionCheckNs), imuMoving, detector.busy || alertActive || burstRegistered)
+        if (idle == idleSensors) return
+        idleSensors = idle
+        if (!burstRegistered) {
+            try { sm.unregisterListener(watchListener) } catch (_: Exception) {}
+            registerWatch()
+        }
+        publishStatus()
     }
 
     private fun updateBurst() {
@@ -390,9 +429,11 @@ class DrivingService : Service(), LocationListener {
 
     /** Re-plans the location request. Called on each fix and when burst, stillness or motion change. */
     private fun evaluateLocation() {
-        val stillSince = VehicleContext.stillSinceMs.value
-        val stillFor = if (stillSince > 0) System.currentTimeMillis() - stillSince else 0L
-        val next = LocationPlan.tier(recentKmh.toList(), burst.burst, stillFor, imuMoving)
+        val now = SystemClock.elapsedRealtimeNanos()
+        // Fixes that stopped arriving (indoors, GPS lost) are not evidence of moving.
+        val fresh = lastFixAtNs >= 0 && now - lastFixAtNs <= FIX_STALE_NS
+        val speeds = if (fresh) recentKmh.toList() else if (recentKmh.isEmpty()) emptyList() else listOf(0.0, 0.0)
+        val next = LocationPlan.tier(speeds, burst.burst, stillForMs(now), imuMoving)
         if (next == tier) return
         tier = next
         requestLocation(next)
@@ -405,7 +446,8 @@ class DrivingService : Service(), LocationListener {
         if (t == LocationTier.PAUSED) return
         if (AutoStart.playServicesAvailable(this)) {
             try {
-                val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, t.intervalMs)
+                val priority = if (t.highAccuracy) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
+                val request = LocationRequest.Builder(priority, t.intervalMs)
                     .setMinUpdateIntervalMillis(1_000L)
                     .setWaitForAccurateLocation(false)
                     .build()
@@ -419,7 +461,7 @@ class DrivingService : Service(), LocationListener {
         }
         try {
             getSystemService(LocationManager::class.java)
-                .requestLocationUpdates(LocationManager.GPS_PROVIDER, t.intervalMs, 0f, this, thread.looper)
+                .requestLocationUpdates(if (t.highAccuracy) LocationManager.GPS_PROVIDER else LocationManager.NETWORK_PROVIDER, t.intervalMs, 0f, this, thread.looper)
             gpsListening = true
         } catch (_: Exception) {
             toast("GPS unavailable")
@@ -437,6 +479,7 @@ class DrivingService : Service(), LocationListener {
         // Fused and passive can deliver the same fix twice.
         if (location.elapsedRealtimeNanos <= lastFixNs) return
         lastFixNs = location.elapsedRealtimeNanos
+        lastFixAtNs = SystemClock.elapsedRealtimeNanos()
         LocationCache.update(location)
         if (!location.hasSpeed()) return
         val kmh = location.speed * 3.6
@@ -515,9 +558,10 @@ class DrivingService : Service(), LocationListener {
             accelHz = accel?.rate?.hz ?: 0,
             gyroHz = gyro?.rate?.hz ?: 0,
             baroHz = baro?.rate?.hz ?: 0,
-            batchMs = accel?.rate?.latencyMs ?: 0,
+            batchMs = accel?.let { if (idleSensors) IdlePlan.latencyMs(caps(it.sensor), it.rate) else it.rate.latencyMs } ?: 0,
             burst = burstRegistered,
             location = tier,
+            stage = tier?.let { LocationPlan.stage(it) },
             mic = sound != null,
         )
     }
@@ -569,6 +613,7 @@ class DrivingService : Service(), LocationListener {
 
     companion object {
         private const val TRIP_TICK_MS = 30_000L
+        private const val FIX_STALE_NS = 30_000_000_000L
         const val ACTION_STOP = "dev.sahilkashid.crashguard.STOP_DRIVING"
         const val EXTRA_AUTO = "auto"
         const val EXTRA_ATTEMPT = "attempt"

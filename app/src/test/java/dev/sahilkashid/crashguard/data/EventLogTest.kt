@@ -54,3 +54,31 @@ class EventLogTest {
         assertEquals(listOf("freeFall", "deltaV", "peak"), record(0).topReasons().map { it.first })
     }
 }
+
+class EventLogAppendTest {
+    private fun record(i: Int) = EventRecord(
+        atMs = 1_000L + i, fired = false, verdict = "below threshold", probability = 0.1, z = -2.0, sensitivity = "LOW",
+        features = linkedMapOf("peakG" to 3.0), contributions = linkedMapOf("peak" to 0.1),
+    )
+
+    @Test
+    fun appendsWithoutRewritingUntilTheSlackIsUsed() {
+        val f = File.createTempFile("events", ".jsonl").apply { delete() }
+        val log = EventLog(f, cap = 10)
+        for (i in 1..10) log.append(record(i))
+        val ino = java.nio.file.Files.getAttribute(f.toPath(), "unix:ino")
+        for (i in 11..60) log.append(record(i))
+        assertEquals("same file: appended, not replaced", ino, java.nio.file.Files.getAttribute(f.toPath(), "unix:ino"))
+        assertEquals(10, log.read().size)
+        assertEquals(1060L, log.read().first().atMs)
+        log.append(record(61))
+        assertEquals(10, log.read().size)
+        assertEquals(1061L, log.read().first().atMs)
+        assertEquals(1052L, log.read().last().atMs)
+        // A fresh instance counts the file again.
+        val again = EventLog(f, cap = 10)
+        again.append(record(62))
+        assertEquals(1062L, again.read().first().atMs)
+        assertEquals(10, again.read().size)
+    }
+}
