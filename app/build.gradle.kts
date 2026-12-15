@@ -17,8 +17,8 @@ android {
         applicationId = "dev.sahilkashid.crashguard"
         minSdk = 29
         targetSdk = 37
-        // Test builds bump versionCode only, never versionName. 0.1.0 = 4, 0.1.1 = 7, test builds 8–11, 0.1.2 = 12, re-release with the Quick Settings tile = 13.
-        versionCode = 13
+        // Test builds bump versionCode only, never versionName. 0.1.0 = 4, 0.1.1 = 7, test builds 8–11, 0.1.2 = 12, re-release with the Quick Settings tile = 13, re-release with the tile state fix = 14.
+        versionCode = 14
         versionName = "0.1.2"
     }
 

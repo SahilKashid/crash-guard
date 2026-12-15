@@ -26,4 +26,11 @@ object TileLogic {
         fineLocation -> TileTap.START
         else -> TileTap.OPEN_APP
     }
+
+    /** What the tile should show right after a tap, before the service has caught up. Null: nothing changes. */
+    fun afterTap(tap: TileTap): TileLook? = when (tap) {
+        TileTap.START -> look(running = true, stage = null)
+        TileTap.STOP -> look(running = false, stage = null)
+        TileTap.OPEN_APP -> null
+    }
 }

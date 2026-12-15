@@ -599,7 +599,10 @@ class DrivingService : Service(), LocationListener {
         )
         val stageChanged = next.stage != _power.value.stage
         _power.value = next
-        if (stageChanged && started) DrivingTileService.refresh(this); DrivingShortcut.update(this)
+        if (stageChanged && started) {
+            DrivingTileService.refresh(this)
+            DrivingShortcut.update(this)
+        }
     }
 
     override fun onDestroy() {

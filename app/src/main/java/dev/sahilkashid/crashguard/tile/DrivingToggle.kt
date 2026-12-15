@@ -22,6 +22,9 @@ object DrivingShortcut {
 
     fun label(running: Boolean) = if (running) "Driving mode · On" else "Driving mode · Off"
 
+    /** Adaptive icon (logo on the app's dark background), showing the current state. */
+    fun iconRes(running: Boolean) = if (running) R.mipmap.ic_shortcut_driving_on else R.mipmap.ic_shortcut_driving_off
+
     /** The toast after a tap. */
     fun toast(runningAfter: Boolean) = if (runningAfter) "Driving mode on" else "Driving mode off"
 
@@ -30,7 +33,7 @@ object DrivingShortcut {
         return ShortcutInfo.Builder(app, ID)
             .setShortLabel(label(running))
             .setLongLabel(label(running))
-            .setIcon(Icon.createWithResource(app, R.drawable.ic_stat_guard))
+            .setIcon(Icon.createWithResource(app, iconRes(running)))
             .setIntent(intent)
             .build()
     }
