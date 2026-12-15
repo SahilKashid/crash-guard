@@ -4,18 +4,18 @@ Car crash detection for Android, built for the Samsung Galaxy S26 (Android 16). 
 
 > **Disclaimer: Crash Guard is not a certified safety or emergency device.** It is a personal, unaudited, sideloaded app. It can miss real crashes and raise false alarms. It depends on sensors, GPS, mobile signal, battery and Android permissions that can fail or be revoked. Its thresholds were tuned on synthetic sensor traces, not real crash data. Don't rely on it as your only way to get help, and never interact with it while driving.
 
-## Unreleased: test build (versionCode 11), next release v0.1.2
+## What's new in 0.1.2
 
-- **Battery while driving.** The gyro drops from 100 Hz to 50 Hz and the barometer from 25 Hz to 10 Hz while driving, and sensor batches stretch from 2 s to 4 s, so the processor wakes half as often. The accelerometer stays at 200 Hz. Plugged in, the quicker settings are kept (2 s batches, gyro 100 Hz, barometer 25 Hz). GPS intervals are unchanged: lengthening them broke crash scenarios in tests (the heading direction and a rollover at speed).
+- **Pulling in and taking the phone out of its mount no longer looks like a rollover.** On 7 Dec, 0.1.1 fired after 55 km/h slowed to 7 km/h to turn into a parking spot, because the rollover check used the fastest speed of the previous 10 s. A rollover now needs vehicle speed (25 km/h) at the last GPS fix before the event, and stopping from under 12 km/h no longer counts as a crash-sized speed drop.
+- **A phone flipped over and knocked while the car crawls is no longer a crash.** On 9 Dec a 5.5 g knock at 1.5 km/h, with the phone flipped about 276°, fired an alert. Now half a turn (180°) or more of the phone turning over, with no vehicle speed, counts as a handled phone and never fires, whichever way up it ends. A rollover also needs a real hit of at least 2.5 g.
+- **Driving on afterwards stops an alert.** If the car is doing 20 km/h or more afterwards, nothing fires, on any sensitivity.
+- **Less battery when the phone is still.** Driving mode used to keep high-accuracy GPS on while parked, because pausing it waited for Activity Recognition to say "still". Now the accelerometer decides: stopped and still for 1 minute pauses location; stopped but being carried uses low-power location. After 30 s still, sensor batches stretch to up to 8 s. Any motion brings everything back at once. The event log also appends instead of rewriting itself for every candidate.
+- **Lighter driving mode.** While driving, the gyro runs at 50 Hz (was 100) and the barometer at 10 Hz (was 25), and sensor batches last 4 s (was 2), so the processor wakes half as often. The accelerometer stays at 200 Hz, and GPS is unchanged. Plugged in, the quicker settings are kept.
 
-
-- **Battery: less drain when the phone is still.** Location in Driving mode no longer waits for Activity Recognition to say STILL before pausing (that never happens indoors), so a parked or forgotten Driving mode kept high-accuracy GPS on every 2 s. Now the accelerometer alone decides: stopped and still for 1 min pauses location completely; stopped but being moved uses low-power (Wi-Fi/cell) location. While still for 30 s, sensor batches stretch from 2 s to up to 8 s, so the CPU wakes a quarter as often. Any motion brings everything back at once.
-- **Event log writes less.** Each candidate used to read and rewrite the whole log (up to ~350 KB). It now appends one line and only trims now and then.
-
-
-- **Pulling in and lifting the phone out of its mount is no longer a "rollover".** On 7 Dec, 0.1.1 fired on Low after 55 km/h slowed to 7 km/h to turn into a parking spot: the phone came off its mount (159° of roll, tilt kept) with a 2.1 g knock and the car stopped. The rollover exemption used the *fastest* speed in the 10 s before, which still read 55 km/h. A rollover now needs vehicle speed (25 km/h) at the **last fix before the trigger**, and stopping from under 12 km/h no longer counts as a crash-sized speed drop.
-- **A phone flipped over and knocked while the car crawls is not a crash.** On 9 Dec, 0.1.1 (versionCode 8) fired on Low at 11:55 IST: a 5.5 g knock at 1.5 km/h, with the phone flipped about 276° and ending upside-down, six seconds after another flip with three knocks. Everything else passed: the vehicle gate (he had just driven), a genuine sharp impact, three corroborating signals. Now half a turn (180°) or more of roll/pitch with no vehicle speed (under 25 km/h at the last fix before the trigger) is a **handled phone** and never fires, whatever tilt it ends at (before, it had to end upright and turn 300° or more). A rollover also needs a real hit of at least 2.5 g.
-- **Driving on afterwards is a veto.** If the car is doing 20 km/h or more afterwards, nothing fires on any level. A recorded 18.8 g phone knock at 27 km/h with 32 km/h afterwards scored 0.55, which would have fired on High.
+**Trade-offs**
+- A rollover at parking pace (under 25 km/h when it starts) is not detected as a rollover.
+- A hard hit on a crawling or stopped car that also flips an unmounted phone over half a turn won't alert.
+- A jolt can wait up to about 4 s instead of 2 s before its batched sensor data arrives, so the countdown can start a little later.
 
 ## What's new in 0.1.1
 
@@ -93,9 +93,9 @@ The goal: as little battery as possible without weakening detection.
 | Sensor samples handled | ~1,000/s | ~325/s (burst only on a candidate) |
 | GPS fixes at cruise | 60/min | 12/min |
 | Rough drain while driving | ~8–12 %/hour | ~3–6 %/hour, mostly GPS |
-| Driving, test build 11 (estimate) | — | GPS unchanged and still the biggest part; sensors and CPU wake-ups lower, so a little less than above, perhaps ~2.5–5 %/hour |
+| Driving, 0.1.2 (estimate) | — | GPS unchanged and still the biggest part; sensors and CPU wake-ups lower, so a little less than above, perhaps ~2.5–5 %/hour |
 | Not driving, auto trip on | negligible (AR transitions) | well under 1 %/hour (AR updates, passive location, step detector; the trip watcher adds about nothing). Each GPS speed check costs up to 3 min of GPS. |
-| Driving mode left on while parked and still (estimate) | — | before test build 10: high-accuracy GPS every 2 s all the time, roughly 2–5 %/hour. From test build 10: location paused and 8 s batches, well under 1 %/hour |
+| Driving mode left on while parked and still (estimate) | — | before 0.1.2: high-accuracy GPS every 2 s all the time, roughly 2–5 %/hour. In 0.1.2: location paused and 8 s batches, well under 1 %/hour |
 
 Settings › Battery shows the live mode (sensor hub batching, or CPU kept awake), the watch rates and the location tier.
 
@@ -212,7 +212,7 @@ Ask each emergency contact to **star you / mark you as a favourite** and allow y
 
 ## Install and first run on the Galaxy S26
 
-1. Download `CrashGuard-0.1.1.apk` from the [latest release](https://github.com/SahilKashid/crash-guard/releases/latest) and open it. Allow installs from your browser or My Files if asked. It installs over 0.1.0 and the earlier test builds and keeps your settings.
+1. Download `CrashGuard-0.1.2.apk` from the [latest release](https://github.com/SahilKashid/crash-guard/releases/latest) and open it. Allow installs from your browser or My Files if asked. It installs over 0.1.0, 0.1.1 and the earlier test builds and keeps your settings.
 2. **Allow restricted settings.** Android 13+ blocks SMS and Call log access for sideloaded apps. Open Crash Guard once, go to **Settings › Apps › Crash Guard**, tap **⋮** (top right), then **Allow restricted settings**, and confirm. If the menu item isn't there yet, try granting SMS in step 3 first (it will be refused), then come back.
 3. In Crash Guard, tap **SETUP** and work down the list:
    - **Notifications:** Allow.
@@ -256,4 +256,4 @@ The release build is minified with R8 and resource shrinking, and signed with th
 
 - applicationId: `dev.sahilkashid.crashguard`
 - minSdk 29, targetSdk 37
-- Latest release 0.1.1 (versionCode 7). 0.1.0 was versionCode 4; versionCodes 5–6 were pre-release test builds of 0.1.1. versionCodes 8–11 are test builds; the next release is 0.1.2.
+- Latest release 0.1.2 (versionCode 12). 0.1.1 was versionCode 7 and 0.1.0 was versionCode 4; the other versionCodes were pre-release test builds.

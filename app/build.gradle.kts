@@ -17,9 +17,9 @@ android {
         applicationId = "dev.sahilkashid.crashguard"
         minSdk = 29
         targetSdk = 37
-        // Test builds bump versionCode only, never versionName. 0.1.0 = 4, test builds 5–6, 0.1.1 = 7, test builds 8–11 (next: 0.1.2).
-        versionCode = 11
-        versionName = "0.1.1"
+        // Test builds bump versionCode only, never versionName. 0.1.0 = 4, 0.1.1 = 7, test builds 8–11, 0.1.2 = 12.
+        versionCode = 12
+        versionName = "0.1.2"
     }
 
     dependenciesInfo {
