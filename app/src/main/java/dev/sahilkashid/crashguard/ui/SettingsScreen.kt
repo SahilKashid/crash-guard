@@ -206,6 +206,14 @@ fun SettingsScreen(
                 }
             }
 
+            Card("QUICK SETTINGS") {
+                Text("Driving mode tile", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Swipe down twice, tap the pencil, and drag Crash Guard into your Quick Settings to switch Driving mode on or off.",
+                    style = MaterialTheme.typography.bodyMedium, color = Palette.Muted,
+                )
+            }
+
             Pill("RESET TUNING", Modifier.fillMaxWidth(), onClick = onReset)
             Text(
                 "Crash Guard ${BuildConfig.VERSION_NAME}",

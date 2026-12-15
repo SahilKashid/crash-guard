@@ -52,6 +52,7 @@ import dev.sahilkashid.crashguard.power.SensorPlanner
 import dev.sahilkashid.crashguard.power.SensorRate
 import dev.sahilkashid.crashguard.trip.TripCoordinator
 import dev.sahilkashid.crashguard.trip.TripEvent
+import dev.sahilkashid.crashguard.tile.DrivingTileService
 import dev.sahilkashid.crashguard.trip.TripLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -158,6 +159,7 @@ class DrivingService : Service(), LocationListener {
             TripLog.log(this, "START", "Driving mode on (${if (auto) "auto trip" else "manual"}${if (intent == null) ", restarted by Android" else ""})")
             Notifications.cancel(this, Notifications.ID_TRIP_TAP)
             _running.value = true
+            DrivingTileService.refresh(this)
             _autoStarted.value = auto
             begin()
         } else if (!auto) {
@@ -583,7 +585,7 @@ class DrivingService : Service(), LocationListener {
     }
 
     private fun publishStatus() {
-        _power.value = PowerStatus(
+        val next = PowerStatus(
             mode = mode,
             accelHz = accel?.rate?.hz ?: 0,
             gyroHz = gyro?.rate?.hz ?: 0,
@@ -591,9 +593,12 @@ class DrivingService : Service(), LocationListener {
             batchMs = accel?.let { if (idleSensors) IdlePlan.latencyMs(caps(it.sensor), it.rate) else it.rate.latencyMs } ?: 0,
             burst = burstRegistered,
             location = tier,
-            stage = tier?.let { LocationPlan.stage(it) },
             mic = sound != null,
+            stage = tier?.let { LocationPlan.stage(it) },
         )
+        val stageChanged = next.stage != _power.value.stage
+        _power.value = next
+        if (stageChanged && started) DrivingTileService.refresh(this)
     }
 
     override fun onDestroy() {
@@ -624,6 +629,7 @@ class DrivingService : Service(), LocationListener {
         }
         io.shutdown()
         _running.value = false
+        DrivingTileService.refresh(this)
         _autoStarted.value = false
         _speedKmh.value = 0.0
         _detectorBusy.value = false
