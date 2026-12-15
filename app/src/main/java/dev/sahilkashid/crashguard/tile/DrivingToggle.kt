@@ -13,25 +13,36 @@ import dev.sahilkashid.crashguard.R
 import dev.sahilkashid.crashguard.driving.DrivingService
 import dev.sahilkashid.crashguard.trip.TripLog
 
-/** The launcher shortcut (long-press the app icon) that toggles Driving mode. */
+/**
+ * ONE launcher shortcut (long-press the app icon, or pinned to the home screen) that toggles Driving mode
+ * every time it is tapped. Its id never changes; its label shows the current state where the launcher allows.
+ */
 object DrivingShortcut {
     const val ID = "toggle_driving"
 
-    fun label(running: Boolean) = if (running) "Stop Driving mode" else "Start Driving mode"
+    fun label(running: Boolean) = if (running) "Driving mode · On" else "Driving mode · Off"
 
-    /** Publishes or updates the dynamic shortcut. Safe to call any time. */
+    /** The toast after a tap. */
+    fun toast(runningAfter: Boolean) = if (runningAfter) "Driving mode on" else "Driving mode off"
+
+    private fun info(app: Context, running: Boolean): ShortcutInfo {
+        val intent = Intent(app, ToggleDrivingActivity::class.java).setAction(Intent.ACTION_VIEW)
+        return ShortcutInfo.Builder(app, ID)
+            .setShortLabel(label(running))
+            .setLongLabel(label(running))
+            .setIcon(Icon.createWithResource(app, R.drawable.ic_stat_guard))
+            .setIntent(intent)
+            .build()
+    }
+
+    /** Publishes the dynamic shortcut, and updates it (and a pinned copy with the same id) to the current state. */
     fun update(context: Context) {
         try {
             val app = context.applicationContext
             val sm = app.getSystemService(ShortcutManager::class.java) ?: return
-            val intent = Intent(app, ToggleDrivingActivity::class.java).setAction(Intent.ACTION_VIEW)
-            val info = ShortcutInfo.Builder(app, ID)
-                .setShortLabel(label(DrivingService.running.value))
-                .setLongLabel(label(DrivingService.running.value))
-                .setIcon(Icon.createWithResource(app, R.drawable.ic_stat_guard))
-                .setIntent(intent)
-                .build()
-            sm.setDynamicShortcuts(listOf(info))
+            val shortcut = info(app, DrivingService.running.value)
+            if (sm.dynamicShortcuts.none { it.id == ID }) sm.setDynamicShortcuts(listOf(shortcut))
+            sm.updateShortcuts(listOf(shortcut))
         } catch (_: Exception) {}
     }
 }

@@ -33,8 +33,33 @@ class TileLogicTest {
 
 class DrivingShortcutTest {
     @Test
-    fun theShortcutLabelIsTheActionItWillTake() {
-        assertEquals("Start Driving mode", DrivingShortcut.label(running = false))
-        assertEquals("Stop Driving mode", DrivingShortcut.label(running = true))
+    fun oneShortcutNamedDrivingModeShowsTheCurrentState() {
+        assertEquals("Driving mode · Off", DrivingShortcut.label(running = false))
+        assertEquals("Driving mode · On", DrivingShortcut.label(running = true))
+        assertEquals("toggle_driving", DrivingShortcut.ID)
+    }
+
+    @Test
+    fun theSameShortcutTogglesBothWays() {
+        // Off -> tap -> start; on -> tap -> stop. Same decision path, same shortcut id.
+        var running = false
+        val seen = mutableListOf<TileTap>()
+        repeat(4) {
+            val tap = TileLogic.tap(running = running, fineLocation = true)
+            seen += tap
+            running = tap == TileTap.START
+        }
+        assertEquals(listOf(TileTap.START, TileTap.STOP, TileTap.START, TileTap.STOP), seen)
+    }
+
+    @Test
+    fun theToastSaysWhichWayItWent() {
+        assertEquals("Driving mode on", DrivingShortcut.toast(runningAfter = true))
+        assertEquals("Driving mode off", DrivingShortcut.toast(runningAfter = false))
+    }
+
+    @Test
+    fun aTapWithoutPreciseLocationOpensTheAppInstead() {
+        assertEquals(TileTap.OPEN_APP, TileLogic.tap(running = false, fineLocation = false))
     }
 }
